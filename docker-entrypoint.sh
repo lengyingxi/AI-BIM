@@ -23,4 +23,12 @@ else
 fi
 
 echo "启动参数：$ARGS"
+
+# 语音合成自检：能把问题暴露在日志里，不用等用户在页面上发现"声音不对"
+if python -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('edge_tts') else 1)" 2>/dev/null; then
+  echo "语音合成：edge-tts 已安装（/tts 可用，页面用真人音色）"
+else
+  echo "语音合成：**未安装 edge-tts**，/tts 会返回 503，页面自动回落浏览器合成音（机械音）"
+fi
+
 exec python tools/serve.py $ARGS
