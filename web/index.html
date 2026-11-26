@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AIbim 运维系统</title>
+<title>韧性医院</title>
 <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
   <aside class="side">
     <div class="brand">
       <div class="logo">AI</div>
-      <div class="brand-txt"><b>AIbim 运维系统</b><i>滨海科创中心 A 座</i></div>
+      <div class="brand-txt"><b>韧性医院</b><i>华东国际医学中心 · L形综合楼</i></div>
       <button class="ic-btn" id="btnSound" title="语音播报开关">
         <svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path class="w1" d="M16 8.5a4.5 4.5 0 0 1 0 7"/><path class="w1" d="M18.5 6a8 8 0 0 1 0 12"/></svg>
       </button>
@@ -19,6 +19,10 @@
     <div class="chat" id="chat"></div>
     <div class="ctxbar" id="ctxBar">
       <span class="ctx-now" id="ctxNow"><i></i>还没开始</span>
+      <div class="mode-seg" id="modeSeg" title="切换问答详略模式：普通版仅给结论与关键关联，专业版含维修工程参数与规范细则">
+        <button type="button" class="on" data-vmode="simple">普通版</button>
+        <button type="button" data-vmode="pro">专业版</button>
+      </div>
       <button class="ai-chip" id="btnAI" title="大模型设置"><u></u><span id="aiTxt">本地理解</span></button>
     </div>
     <div class="composer">
@@ -26,13 +30,14 @@
         <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
       </button>
       <div class="input-wrap">
-        <input id="txt" autocomplete="off" spellcheck="false" placeholder="说一句话，例如“把空压机放到 2 楼 202”">
+        <input id="txt" autocomplete="off" spellcheck="false" placeholder="说一句话，如“把高压氧舱放到401”或“关3楼手术室水阀”">
       </div>
       <button class="send" id="btnSend" title="发送">
         <svg viewBox="0 0 24 24"><path d="M4 12h14"/><path d="M12 5l7 7-7 7"/></svg>
       </button>
     </div>
     <div class="listen" id="listenBar" hidden><span class="wave"><i></i><i></i><i></i><i></i></span><b id="listenState">我在听</b><span id="listenTxt"></span><button id="btnVoiceDone" class="v-done" title="说完点这里，立刻发送">说完</button></div>
+    <div class="side-resizer" id="sideResizer" title="左右拖动调整对话栏宽度"></div>
   </aside>
 
   <main class="stage" id="stage">
@@ -127,6 +132,13 @@ window.addEventListener('error',function(e){
 <script src="js/routes.js"></script>
 <script src="js/ifc.js"></script>
 <script src="js/agent.js"></script>
+<script src="js/equip3d.js"></script>
+<script src="js/mcp/registry.js"></script>
+<script src="js/mcp/spatial.js"></script>
+<script src="js/mcp/equipment.js"></script>
+<script src="js/mcp/architecture.js"></script>
+<script src="js/mcp/mep.js"></script>
+<script src="js/mcp/assets.js"></script>
 <script src="js/mcp.js"></script>
 <script src="js/scene.js"></script>
 <script src="js/detail.js"></script>

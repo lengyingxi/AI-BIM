@@ -7,7 +7,7 @@
   const COL = {
     slab: 0xbcc6d2, wallExt: 0xc9d2dc, wallInt: 0xe4e9ef,
     col: 0xb0bbc7, beam: 0xc2cbd6, door: 0x9c6d3f, glass: 0x6ea6cc,
-    duct: 0x8798a9, valveOpen: 0x0f8f63, valveClosed: 0xd04237,
+    duct: 0x8798a9, pipeWater: 0x1f7ae0, pipeMedgas: 0x00a896, trayWeak: 0x7b5cd6, valveOpen: 0x0f8f63, valveWater: 0x1a6ed8, valveMedgas: 0x009688, valveClosed: 0xd04237,
     edge: 0x7d8b9a, edgeSoft: 0x99a6b4
   };
 
@@ -108,7 +108,7 @@
     const mk = (c, o) => new THREE.MeshStandardMaterial(Object.assign({ color: c, roughness: .92, metalness: 0 }, o || {}));
     const m = {
       slab: mk(COL.slab), wallExt: mk(COL.wallExt), wallInt: mk(COL.wallInt),
-      col: mk(COL.col, { roughness: .85 }), beam: mk(COL.beam), door: mk(COL.door, { roughness: .7 }),
+      col: mk(COL.col, { roughness: .85 }), beam: mk(COL.beam), door: mk(COL.door, { roughness: .7, vertexColors: true }),
       glass: new THREE.MeshStandardMaterial({ color: COL.glass, transparent: true, opacity: .55, roughness: .1, metalness: .2 }),
       duct: mk(COL.duct, { roughness: .45, metalness: .3 })
     };
@@ -173,6 +173,7 @@
       const geo = new THREE.BoxGeometry(s.x1 - s.x0, s.thk, s.y1 - s.y0);
       const mesh = new THREE.Mesh(geo, mats.slab);
       mesh.position.set((s.x0 + s.x1) / 2, s.top - s.thk / 2, -(s.y0 + s.y1) / 2);
+      mesh.receiveShadow = true;
       mesh.userData = { kind: 'slab', data: s, floor: L };
       addEdges(mesh, geo, edgeSoft);
       g.add(mesh); reg.slab.push(mesh);
@@ -211,21 +212,250 @@
 
     M.doors.filter(d => d.floor === L).forEach(d => g.add(buildDoorMesh(d, mats)));
 
-    // 风管逐段建，方便按路由单独高亮
+    // 四专业机电管网 LOD400 精细化建模：圆管(水/医气) + 矩形风管(暖通) + 桥架(弱电) + 真实圆弧90°弯头与法兰三通
     const ductGroup = new THREE.Group();
-    M.ducts.filter(d => d.floor === L).forEach(d => {
-      const [ax, ay, az] = d.a, [bx, by] = d.b;
-      const len = Math.hypot(bx - ax, by - ay) || 1e-6, ux = (bx - ax) / len, uy = (by - ay) / len;
-      // 带法兰 / 支吊架 / 末端风口的真实管段
-      const items = (D() && D().ductItems)
-        ? D().ductItems(d, M)
-        : [{ size: [len, d.h, d.w], matrix: frame((ax + bx) / 2, (ay + by) / 2, az, ux, uy) }];
-      const geo = boxGeo(items);
-      const dm = new THREE.Mesh(geo, mats.duct);
-      dm.userData = { kind: 'duct', data: d, floor: L };
-      ductGroup.add(dm);
-      ductMeshById[d.id] = dm;
-      reg.duct.push(dm);
+    const flDucts = M.ducts.filter(d => d.floor === L);
+    const toV3 = p => new THREE.Vector3(p[0], p[2], -p[1]);
+    const vKey = (sys, p) => sys + ':' + Math.round(p[0] * 8) + ',' + Math.round(p[1] * 8) + ',' + Math.round(p[2] * 8);
+
+    // 1. 统计每个专业管线的拓扑节点连接关系，识别 90° 弯头与三通节点
+    const nodeMap = {};
+    flDucts.forEach(d => {
+      const sys = d.system || 'hvac';
+      const ka = vKey(sys, d.a), kb = vKey(sys, d.b);
+      if (!nodeMap[ka]) nodeMap[ka] = { sys, p: d.a, list: [] };
+      if (!nodeMap[kb]) nodeMap[kb] = { sys, p: d.b, list: [] };
+      nodeMap[ka].list.push({ d, end: 'a', other: d.b });
+      nodeMap[kb].list.push({ d, end: 'b', other: d.a });
+    });
+
+    // 记录每个管段两端为真实圆弧弯头让出的切点退让距离 trimA / trimB
+    const trimMap = {};
+    flDucts.forEach(d => { trimMap[d.id] = { a: 0, b: 0 }; });
+    const elbows = [];
+    const tees = [];
+
+    Object.values(nodeMap).forEach(nd => {
+      if (nd.list.length === 2) {
+        const e1 = nd.list[0], e2 = nd.list[1];
+        const P = toV3(nd.p), P1 = toV3(e1.other), P2 = toV3(e2.other);
+        const v1 = P1.clone().sub(P), v2 = P2.clone().sub(P);
+        const l1 = v1.length(), l2 = v2.length();
+        if (l1 > 0.12 && l2 > 0.12) {
+          const u1 = v1.clone().normalize(), u2 = v2.clone().normalize();
+          const dot = u1.dot(u2);
+          if (Math.abs(dot) < 0.35) {
+            const wMax = Math.min(e1.d.w || 0.15, e2.d.w || 0.15);
+            const hMax = Math.min(e1.d.h || 0.15, e2.d.h || 0.15);
+            const isRound = nd.sys === 'water' || nd.sys === 'medgas';
+            const rBase = isRound ? Math.max(0.11, wMax * 1.45) : Math.max(0.18, Math.max(wMax, hMax) * 0.72);
+            const R = Math.min(l1 * 0.36, l2 * 0.36, rBase);
+            if (R > 0.06) {
+              trimMap[e1.d.id][e1.end] = Math.max(trimMap[e1.d.id][e1.end], R);
+              trimMap[e2.d.id][e2.end] = Math.max(trimMap[e2.d.id][e2.end], R);
+              elbows.push({ sys: nd.sys, P, u1, u2, R, w: wMax, h: hMax, refDuct: e1.d });
+            }
+          }
+        }
+      } else if (nd.list.length >= 3) {
+        const wMax = Math.max.apply(null, nd.list.map(x => x.d.w || 0.15));
+        const hMax = Math.max.apply(null, nd.list.map(x => x.d.h || 0.15));
+        tees.push({ sys: nd.sys, P: toV3(nd.p), w: wMax, h: hMax, list: nd.list, refDuct: nd.list[0].d });
+      }
+    });
+
+    const orientCyl = (mesh, dir) => {
+      const up = new THREE.Vector3(0, 1, 0);
+      const q = new THREE.Quaternion().setFromUnitVectors(up, dir.clone().normalize());
+      mesh.quaternion.copy(q);
+    };
+
+    const matForSys = sys => sys === 'water' ? (mats.pipeWater || mats.duct)
+      : sys === 'medgas' ? (mats.pipeMedgas || mats.duct)
+      : sys === 'weak' ? (mats.trayWeak || mats.duct) : mats.duct;
+    // 为真圆管与圆弧弯头/三通提供非 vertexColors 专属克隆材质，彻底杜绝无顶点色导致黑面问题
+    const fitMatCache = {};
+    const fitMatForSys = sys => {
+      if (!fitMatCache[sys]) {
+        const base = matForSys(sys);
+        const m = base.clone();
+        // 严格沿用对应专业直管的原始材质（贴图、色彩、粗糙度、金属度完全一致），仅关闭 vertexColors 防止无顶点色发黑
+        m.vertexColors = false;
+        m.needsUpdate = true;
+        fitMatCache[sys] = m;
+      }
+      return fitMatCache[sys];
+    };
+
+    // 2. 构建每条管段（水/医气为真圆管+法兰接头，暖通/弱电为精装风管/桥架，两端已精确退让给真实弯头）
+    flDucts.forEach(d => {
+      const dSys = d.system || 'hvac';
+      const dMat = matForSys(dSys);
+      const A0 = toV3(d.a), B0 = toV3(d.b);
+      const vec = B0.clone().sub(A0);
+      const fullLen = vec.length();
+      if (fullLen < 0.02) return;
+      const dir = vec.clone().normalize();
+      const tr = trimMap[d.id] || { a: 0, b: 0 };
+      const tA = Math.min(tr.a, fullLen * 0.42), tB = Math.min(tr.b, fullLen * 0.42);
+      const A = A0.clone().addScaledVector(dir, tA);
+      const B = B0.clone().addScaledVector(dir, -tB);
+      const len = Math.max(0.04, B.distanceTo(A));
+      const mid = A.clone().add(B).multiplyScalar(0.5);
+
+      if (dSys === 'water' || dSys === 'medgas') {
+        const rad = Math.max(0.028, Math.min(0.14, (d.w || 0.08) * 0.52));
+        const pipeGrp = new THREE.Group();
+        const fMat = fitMatForSys(dSys);
+        const body = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad, len, 14), fMat);
+        body.position.copy(mid);
+        orientCyl(body, dir);
+        body.userData = { kind: 'duct', data: d, floor: L };
+        pipeGrp.add(body);
+        // 管段中间每 4.5m 加一道凸缘法兰环，增强真实工业管道质感
+        if (len > 3.2) {
+          const nF = Math.min(4, Math.floor(len / 4.2));
+          for (let fi = 1; fi <= nF; fi++) {
+            const fp = A.clone().lerp(B, fi / (nF + 1));
+            const flg = new THREE.Mesh(new THREE.CylinderGeometry(rad * 1.32, rad * 1.32, 0.036, 14), fMat);
+            flg.position.copy(fp);
+            orientCyl(flg, dir);
+            flg.userData = { kind: 'duct', data: d, floor: L };
+            pipeGrp.add(flg);
+          }
+        }
+        pipeGrp.userData = { kind: 'duct', data: d, floor: L };
+        ductGroup.add(pipeGrp);
+        ductMeshById[d.id] = body;
+        reg.duct.push(body);
+      } else {
+        // 暖通矩形风管 / 弱电桥架：使用退让后的端点构造，确保转角处无缝衔接圆弧弯头
+        const dTrim = Object.assign({}, d, {
+          a: [A.x, -A.z, A.y],
+          b: [B.x, -B.z, B.y]
+        });
+        const [ax, ay, az] = dTrim.a, [bx, by, bz] = dTrim.b;
+        const hLen = Math.hypot(bx - ax, by - ay);
+        let dm;
+        if (hLen < 0.05 && Math.abs(bz - az) > 0.05) {
+          // 竖向立管
+          const geoV = new THREE.BoxGeometry(d.w || 0.3, Math.abs(bz - az), d.h || 0.3);
+          dm = new THREE.Mesh(geoV, fitMatForSys(dSys));
+          dm.position.set((ax + bx) / 2, (az + bz) / 2, -(ay + by) / 2);
+        } else {
+          const ux = (bx - ax) / (hLen || 1e-6), uy = (by - ay) / (hLen || 1e-6);
+          const items = (D() && D().ductItems)
+            ? D().ductItems(dTrim, M)
+            : [{ size: [hLen, d.h, d.w], matrix: frame((ax + bx) / 2, (ay + by) / 2, az, ux, uy) }];
+          dm = new THREE.Mesh(boxGeo(items), dMat);
+        }
+        dm.userData = { kind: 'duct', data: d, floor: L };
+        ductGroup.add(dm);
+        ductMeshById[d.id] = dm;
+        reg.duct.push(dm);
+      }
+    });
+
+    // 3. 构建全部真实 90° 圆弧弯头（圆管采用真 TubeGeometry 圆弧弯头 + 双端法兰；风管/桥架采用多段圆弧虾米腰弯头 + 双法兰）
+    elbows.forEach(eb => {
+      const dMat = fitMatForSys(eb.sys);
+      const { P, u1, u2, R, w, h, refDuct } = eb;
+      const C = P.clone().addScaledVector(u1, R).addScaledVector(u2, R);
+      const ptAt = th => C.clone().addScaledVector(u1, -R * Math.sin(th)).addScaledVector(u2, -R * Math.cos(th));
+      const tanAt = th => u1.clone().multiplyScalar(-Math.cos(th)).addScaledVector(u2, Math.sin(th)).normalize();
+
+      if (eb.sys === 'water' || eb.sys === 'medgas') {
+        const rad = Math.max(0.028, Math.min(0.14, (w || 0.08) * 0.52));
+        const pts = [];
+        for (let i = 0; i <= 8; i++) pts.push(ptAt((i / 8) * Math.PI / 2));
+        const curve = new THREE.CatmullRomCurve3(pts);
+        const elbowMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, rad, 12, false), dMat);
+        elbowMesh.userData = { kind: 'duct', data: refDuct, floor: L, isFitting: true };
+        ductGroup.add(elbowMesh);
+        reg.duct.push(elbowMesh);
+        // 弯头两端承插法兰环
+        [[ptAt(0), u1], [ptAt(Math.PI / 2), u2]].forEach(([fp, fdir]) => {
+          const flg = new THREE.Mesh(new THREE.CylinderGeometry(rad * 1.35, rad * 1.35, 0.04, 14), dMat);
+          flg.position.copy(fp);
+          orientCyl(flg, fdir);
+          flg.userData = { kind: 'duct', data: refDuct, floor: L, isFitting: true };
+          ductGroup.add(flg);
+        });
+      } else {
+        // 矩形风管 / 弱电紫桥架：严格右手坐标系(det=+1)的 9 段平滑圆弧弯头 + 双端承插法兰框（绝不黑面、绝不断缝）
+        const segs = 9;
+        const rawB = new THREE.Vector3().crossVectors(u1, u2);
+        const isHoriz = Math.abs(rawB.y) > 0.65;
+        const rhQuat = (tVec) => {
+          const xAxis = tVec.clone().normalize();
+          let yAxis;
+          if (isHoriz) {
+            yAxis = new THREE.Vector3(0, 1, 0);
+          } else {
+            const sideRef = rawB.lengthSq() > 1e-6 ? rawB.clone().normalize() : new THREE.Vector3(0, 0, 1);
+            yAxis = new THREE.Vector3().crossVectors(sideRef, xAxis).normalize();
+            if (yAxis.lengthSq() < 1e-6) yAxis = new THREE.Vector3(0, 1, 0);
+          }
+          const zAxis = new THREE.Vector3().crossVectors(xAxis, yAxis).normalize();
+          yAxis = new THREE.Vector3().crossVectors(zAxis, xAxis).normalize();
+          const m4 = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
+          return new THREE.Quaternion().setFromRotationMatrix(m4);
+        };
+        const isWeak = eb.sys === 'weak';
+        const bw = isWeak ? (Math.max(0.10, w || 0.06) + 0.018) : (w || 0.32);
+        const bh = isWeak ? Math.max(0.05, h || 0.04) : (h || 0.22);
+        for (let i = 0; i < segs; i++) {
+          const t0 = (i / segs) * Math.PI / 2;
+          const t1 = ((i + 1) / segs) * Math.PI / 2;
+          const p0 = ptAt(t0), p1 = ptAt(t1);
+          const midP = p0.clone().add(p1).multiplyScalar(0.5);
+          const segDir = p1.clone().sub(p0);
+          const segLen = Math.max(segDir.length() * 1.45, bw * 0.22);
+          const segMesh = new THREE.Mesh(new THREE.BoxGeometry(segLen, bh, bw), dMat);
+          segMesh.position.copy(midP);
+          segMesh.quaternion.copy(rhQuat(segDir));
+          segMesh.userData = { kind: 'duct', data: refDuct, floor: L, isFitting: true };
+          ductGroup.add(segMesh);
+          if (i === 4) reg.duct.push(segMesh);
+        }
+        const flgPadW = Math.min(0.036, bw * 0.24), flgPadH = Math.min(0.036, bh * 0.24);
+        const flgThk = Math.min(0.045, Math.max(0.018, bw * 0.30));
+        [[ptAt(0), tanAt(0)], [ptAt(Math.PI / 2), tanAt(Math.PI / 2)]].forEach(([fp, tVec]) => {
+          const flg = new THREE.Mesh(new THREE.BoxGeometry(flgThk, bh + flgPadH, bw + flgPadW), dMat);
+          flg.position.copy(fp);
+          flg.quaternion.copy(rhQuat(tVec));
+          flg.userData = { kind: 'duct', data: refDuct, floor: L, isFitting: true };
+          ductGroup.add(flg);
+        });
+      }
+    });
+
+    // 4. 构建三通/四通管件接头（圆管为球形+法兰三通，风管/桥架为法兰三通箱）
+    tees.forEach(t => {
+      const dMat = fitMatForSys(t.sys);
+      if (t.sys === 'water' || t.sys === 'medgas') {
+        const rad = Math.max(0.032, Math.min(0.15, (t.w || 0.08) * 0.62));
+        const hub = new THREE.Mesh(new THREE.SphereGeometry(rad * 1.12, 12, 10), dMat);
+        hub.position.copy(t.P);
+        hub.userData = { kind: 'duct', data: t.refDuct, floor: L, isFitting: true };
+        ductGroup.add(hub);
+        t.list.forEach(br => {
+          const dir = toV3(br.other).sub(t.P).normalize();
+          const flg = new THREE.Mesh(new THREE.CylinderGeometry(rad * 1.28, rad * 1.28, 0.038, 12), dMat);
+          flg.position.copy(t.P).addScaledVector(dir, rad * 1.15);
+          orientCyl(flg, dir);
+          flg.userData = { kind: 'duct', data: t.refDuct, floor: L, isFitting: true };
+          ductGroup.add(flg);
+        });
+      } else {
+        const isWk = t.sys === 'weak';
+        const tw = isWk ? Math.min(0.22, Math.max(0.11, t.w || 0.12)) : Math.min(0.62, (t.w || 0.32) + 0.03);
+        const th = isWk ? Math.min(0.11, Math.max(0.05, t.h || 0.06)) : Math.min(0.38, (t.h || 0.22) + 0.03);
+        const box = new THREE.Mesh(new THREE.BoxGeometry(tw, th, tw), dMat);
+        box.position.copy(t.P);
+        box.userData = { kind: 'duct', data: t.refDuct, floor: L, isFitting: true };
+        ductGroup.add(box);
+      }
     });
     if (ductGroup.children.length) { g.add(ductGroup); g.userData.ducts = ductGroup; }
     const own = [];
@@ -274,14 +504,72 @@
     return mesh;
   }
 
+  /* 门构件 (LOD350)：门套框 + 门槛石 + 单/双门扇 + 装饰芯板 + 玻璃观察窗 + 内外执手锁 + 合页 + 顶装闭门器
+     全部合并入单一 Mesh 并以顶点色区分明暗，拾取、拓宽、移位、隔离完全无损兼容 */
   function buildDoorMesh(d, mats) {
     const [ux, uy] = d.dir;
-    const geo = boxGeo([{
-      size: [d.w * .94, d.h * .97, Math.max(d.t * .55, .04)],
-      matrix: frame(d.pos[0], d.pos[1], d.pos[2] + d.h / 2, ux, uy)
-    }]);
+    const px = d.pos[0], py = d.pos[1], pz = d.pos[2];
+    const w = d.w || 1.0, h = d.h || 2.1, wt = Math.max(d.t || .2, .16);
+    const leafT = Math.max(wt * .36, .048);
+    const frameT = wt + .032, jambW = .052;
+    const P = (s, z) => frame(px + ux * s, py + uy * s, pz + z, ux, uy);
+    const C_FRAME = [.68, .62, .56], C_LEAF = [1, 1, 1], C_PANEL = [.88, .82, .76],
+          C_STEEL = [.84, .88, .92], C_GLASS = [.76, .92, 1.0], C_DARK = [.32, .35, .38];
+    const items = [];
+    // 左右门套立框 + 上门套横框 + 底部门槛石
+    items.push({ uv: true, size: [jambW, h, frameT], c: C_FRAME, matrix: P(-w / 2 + jambW / 2, h / 2) });
+    items.push({ uv: true, size: [jambW, h, frameT], c: C_FRAME, matrix: P(w / 2 - jambW / 2, h / 2) });
+    items.push({ uv: true, size: [w, jambW, frameT], c: C_FRAME, matrix: P(0, h - jambW / 2) });
+    items.push({ size: [w - jambW * 1.5, .024, wt + .02], c: C_DARK, matrix: P(0, .012) });
+
+    const innerW = Math.max(.3, w - jambW * 2);
+    const innerH = Math.max(.8, h - jambW - .024);
+    const zc = .024 + innerH / 2;
+    const isDouble = w >= 1.38;
+
+    if (isDouble) {
+      const lw = innerW / 2 - .008;
+      [-1, 1].forEach(sg => {
+        const cx = sg * (lw / 2 + .004);
+        // 门扇主体
+        items.push({ uv: true, size: [lw, innerH, leafT], c: C_LEAF, matrix: P(cx, zc) });
+        // 上部防火观察窗 + 下部装饰凹板
+        if (lw > .38) {
+          items.push({ size: [lw * .46, innerH * .28, leafT + .014], c: C_GLASS, matrix: P(cx, zc + innerH * .18) });
+          items.push({ size: [lw * .66, innerH * .34, leafT + .008], c: C_PANEL, matrix: P(cx, zc - innerH * .22) });
+        }
+        // 双门拉手 / 推杆锁 + 3道合页 + 顶部闭门器
+        const hx = sg * (.07);
+        items.push({ size: [.028, .26, leafT + .07], c: C_STEEL, matrix: P(hx, Math.min(h * .48, 1.02)) });
+        [.32, .52, .82].forEach(kh => {
+          items.push({ size: [.018, .09, leafT + .024], c: C_STEEL, matrix: P(sg * (innerW / 2 - .01), h * kh) });
+        });
+        items.push({ size: [.22, .055, leafT + .055], c: C_STEEL, matrix: P(sg * (innerW * .28), h - jambW - .04) });
+      });
+      // 双门中缝压条
+      items.push({ size: [.016, innerH, leafT + .01], c: C_DARK, matrix: P(0, zc) });
+    } else {
+      // 单扇门主体 + 上部观察亮窗 + 下部凹凸芯板
+      items.push({ uv: true, size: [innerW, innerH, leafT], c: C_LEAF, matrix: P(0, zc) });
+      if (innerW > .45) {
+        items.push({ size: [innerW * .56, innerH * .26, leafT + .012], c: C_GLASS, matrix: P(0, zc + innerH * .20) });
+        items.push({ size: [innerW * .68, innerH * .36, leafT + .008], c: C_PANEL, matrix: P(0, zc - innerH * .20) });
+      }
+      // 内外分体执手锁座 + 横向执手杆
+      const lx = innerW / 2 - .11;
+      items.push({ size: [.042, .16, leafT + .036], c: C_STEEL, matrix: P(lx, 1.00) });
+      items.push({ size: [.13, .026, leafT + .085], c: C_STEEL, matrix: P(lx - .04, 1.02) });
+      // 合页 × 3 + 顶部液压闭门器
+      [.22, .52, .82].forEach(kh => {
+        items.push({ size: [.018, .095, leafT + .024], c: C_STEEL, matrix: P(-innerW / 2 + .01, h * kh) });
+      });
+      items.push({ size: [.24, .055, leafT + .055], c: C_STEEL, matrix: P(-innerW * .22, h - jambW - .04) });
+    }
+
+    const geo = boxGeo(items);
     const mesh = new THREE.Mesh(geo, mats.door);
     mesh.userData = { kind: 'door', data: d, floor: d.floor };
+    d._mesh = mesh;
     reg.door.push(mesh);
     return mesh;
   }
@@ -298,30 +586,74 @@
     return mesh;
   }
 
-  /* 阀件：顺着管子放阀体 + 两侧法兰 + 阀杆手轮，
+  /* 阀件 (LOD350)：顺着管子放阀体 + 加强筋 + 两侧角钢法兰 + 电动执行器箱 + 开度刻度盘 + 阀杆手轮，
      只有一个 mesh（拾取、隔离、高亮都能直接复用），明暗靠顶点色区分 */
   function buildValveMesh(v) {
-    let ux = 1, uy = 0, best = 9;
-    M.ducts.filter(d => d.floor === v.floor).forEach(d => {
+    let ux = 1, uy = 0, best = 9, hostDuct = null;
+    M.ducts.filter(d => d.floor === v.floor && (d.system || 'hvac') === (v.system || 'hvac')).forEach(d => {
       const L = Math.hypot(d.b[0] - d.a[0], d.b[1] - d.a[1]) || 1;
       const cx = (d.b[0] - d.a[0]) / L, cy = (d.b[1] - d.a[1]) / L;
       const px = v.pos[0] - d.a[0], py = v.pos[1] - d.a[1];
       const t = Math.max(0, Math.min(L, px * cx + py * cy));
       const dd = Math.hypot(px - cx * t, py - cy * t);
-      if (dd < best) { best = dd; ux = cx; uy = cy; }
+      if (dd < best) { best = dd; ux = cx; uy = cy; hostDuct = d; }
     });
+    const nx = uy, ny = -ux;
     const [vx, vy, vz] = v.pos;
-    const items = [
-      { size: [.36, .3, .36], matrix: frame(vx, vy, vz, ux, uy), c: [1, 1, 1] },
-      { size: [.05, .42, .42], matrix: frame(vx - ux * .195, vy - uy * .195, vz, ux, uy), c: [.78, .82, .86] },
-      { size: [.05, .42, .42], matrix: frame(vx + ux * .195, vy + uy * .195, vz, ux, uy), c: [.78, .82, .86] },
-      { size: [.07, .2, .07], matrix: frame(vx, vy, vz + .24, ux, uy), c: [.6, .65, .7] },
-      { size: [.26, .04, .26], matrix: frame(vx, vy, vz + .35, ux, uy), c: [.7, .74, .78] }
-    ];
+    const vsys = v.system || 'hvac';
+    const dw = (hostDuct && hostDuct.w) || (vsys === 'hvac' ? 0.32 : (vsys === 'water' ? 0.045 : 0.032));
+    const dh = (hostDuct && hostDuct.h) || dw;
+    let items;
+    if (vsys === 'hvac') {
+      // 暖通电动防火/风量调节阀：严格按宿主风管真实截面(dw×dh)匹配，侧面配紧凑型 BELIMO 执行器
+      const len = Math.min(0.26, Math.max(0.16, dw * 0.45));
+      const flgW = dw + 0.06, flgH = dh + 0.06;
+      items = [
+        { size: [len, dh + 0.015, dw + 0.015], matrix: frame(vx, vy, vz, ux, uy), c: [1, 1, 1] },
+        { size: [0.028, flgH, flgW], matrix: frame(vx - ux * (len / 2), vy - uy * (len / 2), vz, ux, uy), c: [.78, .82, .86] },
+        { size: [0.028, flgH, flgW], matrix: frame(vx + ux * (len / 2), vy + uy * (len / 2), vz, ux, uy), c: [.78, .82, .86] },
+        // 侧面紧凑电动执行器
+        { size: [0.13, 0.095, 0.065], matrix: frame(vx + nx * (dw / 2 + 0.045), vy + ny * (dw / 2 + 0.045), vz, ux, uy), c: [.96, .58, .18] },
+        { size: [0.04, 0.035, 0.025], matrix: frame(vx + nx * (dw / 2 + 0.085), vy + ny * (dw / 2 + 0.085), vz, ux, uy), c: [.30, .35, .42] }
+      ];
+    } else if (vsys === 'water') {
+      // 医用给排水真实比例法兰闸阀/蝶阀：按管径 dw 精确缩放（DN80主阀~16cm，DN32支阀~9cm）
+      const R = Math.max(0.032, Math.min(0.085, dw * 0.72));
+      const bodyL = R * 2.4;
+      const flgD = R * 2.5;
+      const stemH = R * 2.1;
+      const whD = R * 2.6;
+      items = [
+        { size: [bodyL, R * 1.9, R * 1.9], matrix: frame(vx, vy, vz, ux, uy), c: [1, 1, 1] },
+        { size: [0.022, flgD, flgD], matrix: frame(vx - ux * (bodyL / 2), vy - uy * (bodyL / 2), vz, ux, uy), c: [.78, .84, .90] },
+        { size: [0.022, flgD, flgD], matrix: frame(vx + ux * (bodyL / 2), vy + uy * (bodyL / 2), vz, ux, uy), c: [.78, .84, .90] },
+        // 紧凑阀盖与立式阀杆
+        { size: [R * 0.75, stemH, R * 0.75], matrix: frame(vx, vy, vz + R * 0.8 + stemH * 0.5, ux, uy), c: [.72, .78, .85] },
+        // 精致圆形/十字手轮（严格贴合阀杆顶端，绝不漂浮）
+        { size: [whD, 0.018, 0.024], matrix: frame(vx, vy, vz + R * 0.8 + stemH, ux, uy), c: [.28, .34, .42] },
+        { size: [0.024, 0.018, whD], matrix: frame(vx, vy, vz + R * 0.8 + stemH, ux, uy), c: [.28, .34, .42] },
+        { size: [whD * 0.92, 0.016, whD * 0.92], matrix: frame(vx, vy, vz + R * 0.8 + stemH, ux, uy), c: [.85, .90, .95] }
+      ];
+    } else {
+      // 医用气体真实比例管路球阀：紧凑阀体 + 90° 启闭手柄（DN32主阀~10cm，DN15支阀~6.5cm）
+      const R = Math.max(0.024, Math.min(0.055, dw * 0.75));
+      const bodyL = R * 2.6;
+      const flgD = R * 2.2;
+      const levL = Math.max(0.075, R * 3.0);
+      items = [
+        { size: [bodyL, R * 1.8, R * 1.8], matrix: frame(vx, vy, vz, ux, uy), c: [1, 1, 1] },
+        { size: [0.016, flgD, flgD], matrix: frame(vx - ux * (bodyL / 2), vy - uy * (bodyL / 2), vz, ux, uy), c: [.82, .88, .86] },
+        { size: [0.016, flgD, flgD], matrix: frame(vx + ux * (bodyL / 2), vy + uy * (bodyL / 2), vz, ux, uy), c: [.82, .88, .86] },
+        { size: [R * 0.6, R * 1.4, R * 0.6], matrix: frame(vx, vy, vz + R * 1.3, ux, uy), c: [.75, .80, .82] },
+        // 球阀一字长手柄
+        { size: [levL, 0.016, 0.022], matrix: frame(vx + ux * (levL * 0.35), vy + uy * (levL * 0.35), vz + R * 2.0, ux, uy), c: [.92, .32, .24] }
+      ];
+    }
     const geo = boxGeo(items);
+    const vOpenCol = (vsys === 'water') ? COL.valveWater : (vsys === 'medgas') ? COL.valveMedgas : COL.valveOpen;
     const m = new THREE.MeshStandardMaterial({
-      color: v.open ? COL.valveOpen : COL.valveClosed,
-      roughness: .55, metalness: .3, vertexColors: true, envMapIntensity: .6
+      color: v.open ? vOpenCol : COL.valveClosed,
+      roughness: .38, metalness: .34, vertexColors: true, envMapIntensity: .70
     });
     const mesh = new THREE.Mesh(geo, m);
     mesh.userData = { kind: 'valve', data: v, floor: v.floor };
@@ -389,13 +721,15 @@
   /* ---------------- 初始化 ---------------- */
   S.init = function (canvas) {
     renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setClearColor(0x000000, 0);
     if (THREE.ColorManagement) THREE.ColorManagement.legacyMode = false;
     if (THREE.sRGBEncoding) renderer.outputEncoding = THREE.sRGBEncoding;
     // 电影级色调映射：金属、玻璃、木饰面才有层次，不然全是灰片
     renderer.toneMapping = THREE.ACESFilmicToneMapping != null ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
-    renderer.toneMappingExposure = 0.92;
+    renderer.toneMappingExposure = 1.06;
 
     scene = new THREE.Scene();
     scene.fog = new THREE.Fog(0xf2f5f8, 110, 240);
@@ -417,10 +751,27 @@
     raycaster = new THREE.Raycaster();
     ptr = new THREE.Vector2();
 
-    scene.add(new THREE.HemisphereLight(0xffffff, 0xa8b7c8, .58));
-    [[48, 70, 34, .70], [-40, 34, -40, .24], [12, -30, 12, .12]].forEach(([x, y, z, i]) => {
-      const d = new THREE.DirectionalLight(0xffffff, i); d.position.set(x, y, z); scene.add(d);
-    });
+    scene.add(new THREE.HemisphereLight(0xf8fbff, 0xcbd5e1, .70));
+    const sun = new THREE.DirectionalLight(0xfffcf5, .86);
+    sun.position.set(42, 56, 32);
+    sun.castShadow = true;
+    sun.shadow.mapSize.width = 2048;
+    sun.shadow.mapSize.height = 2048;
+    sun.shadow.camera.near = 10;
+    sun.shadow.camera.far = 140;
+    sun.shadow.camera.left = -45;
+    sun.shadow.camera.right = 45;
+    sun.shadow.camera.top = 45;
+    sun.shadow.camera.bottom = -45;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.025;
+    scene.add(sun);
+    const fillL = new THREE.DirectionalLight(0xdbeafe, .36);
+    fillL.position.set(-28, 24, -26);
+    scene.add(fillL);
+    const bounceL = new THREE.DirectionalLight(0xf1f5f9, .16);
+    bounceL.position.set(0, -14, 0);
+    scene.add(bounceL);
 
     // 环境贴图：玻璃和镀锌钢板靠它才有高光，否则金属面永远是平的死灰
     if (D() && D().env) D().env(renderer, scene);
@@ -454,6 +805,14 @@
 
     resize();
     window.addEventListener('resize', resize);
+    // Ctrl + 鼠标左键拖动：沿鼠标指针命中的 3D 空间点旋转视角（捕获阶段拦截 OrbitControls 默认平移）
+    canvas.addEventListener('pointerdown', onCtrlOrbitDown, true);
+    window.addEventListener('pointermove', onCtrlOrbitMove, true);
+    window.addEventListener('pointerup', onCtrlOrbitUp, true);
+    window.addEventListener('pointercancel', onCtrlOrbitUp, true);
+    window.addEventListener('keydown', onNavKeyDown);
+    window.addEventListener('keyup', onNavKeyUp);
+    window.addEventListener('blur', () => { for (const k in navKeys) navKeys[k] = false; ctrlOrbit = null; });
     canvas.addEventListener('pointerdown', onDown);
     canvas.addEventListener('pointerup', onUp);
     canvas.addEventListener('pointermove', onMove);
@@ -477,17 +836,39 @@
   }
   S.flyTo = flyTo;
 
+  function modelSpan() {
+    const rs = (M && M.rooms) || [];
+    if (!rs.length) return { cx: 22.9, cy: 16.4, w: 45.8, d: 32.8, h: 20.3 };
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    rs.forEach(r => { if (r.x0 < x0) x0 = r.x0; if (r.x1 > x1) x1 = r.x1; if (r.y0 < y0) y0 = r.y0; if (r.y1 > y1) y1 = r.y1; });
+    const h = (M.meta && M.meta.roof) || 20.3;
+    return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: Math.max(12, x1 - x0), d: Math.max(12, y1 - y0), h: h };
+  }
+
   const VIEWS = {
-    all: { p: new THREE.Vector3(50, 33, 31), t: new THREE.Vector3(16.5, 9.2, -7.8) },
-    floor: elev => {
-      // 按视口比例自适应取景，保证整层平面都收进画面
-      const t = new THREE.Vector3(16.5, elev + .2, -7.8);
+    get all() {
+      const sp = modelSpan();
       const asp = camera ? (camera.aspect || 1.4) : 1.4;
-      const D = 25.5 * Math.max(1, 1.32 / Math.max(asp, .62));
-      const dir = new THREE.Vector3(.10, .80, .59).normalize().multiplyScalar(D);
+      const fov = (camera ? camera.fov : 40) * Math.PI / 180;
+      const rad = Math.hypot(sp.w, sp.d, sp.h) * 0.56;
+      const D = (rad / Math.sin(fov / 2)) * Math.max(1.0, 1.15 / Math.max(asp, 0.72));
+      const t = new THREE.Vector3(sp.cx, sp.h * 0.42, -sp.cy);
+      const p = t.clone().add(new THREE.Vector3(0.58, 0.48, 0.66).normalize().multiplyScalar(D));
+      return { p, t };
+    },
+    floor: elev => {
+      // 动态按整栋楼实际外廓尺寸自适应取景，保证任何楼层 100% 完整收进画面！
+      const sp = modelSpan();
+      const asp = camera ? (camera.aspect || 1.4) : 1.4;
+      const fov = (camera ? camera.fov : 40) * Math.PI / 180;
+      const needW = sp.w / Math.max(asp, 0.65);
+      const needD = sp.d * 1.24;
+      const D = (Math.max(needW, needD) / (2 * Math.tan(fov / 2))) * 1.32;
+      const t = new THREE.Vector3(sp.cx, elev + 0.6, -sp.cy);
+      const dir = new THREE.Vector3(0.08, 0.82, 0.56).normalize().multiplyScalar(D);
       return { p: t.clone().add(dir), t };
     },
-    room: (elev, cx, cy) => ({ p: new THREE.Vector3(cx + 3.6, elev + 14.5, -cy + 10.5), t: new THREE.Vector3(cx, elev + .3, -cy) })
+    room: (elev, cx, cy) => ({ p: new THREE.Vector3(cx + 3.2, elev + 10.5, -cy + 8.0), t: new THREE.Vector3(cx, elev + .6, -cy) })
   };
 
   S.viewAll = function (animate) {
@@ -578,6 +959,94 @@
   }
   S.applyBody = applyBody;
 
+  let panelBadgeG = null;
+  S.clearElecBadge = function () {
+    if (panelBadgeG) {
+      scene.remove(panelBadgeG);
+      panelBadgeG.traverse(o => {
+        if (o.geometry) o.geometry.dispose();
+        if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); }
+      });
+      panelBadgeG = null;
+    }
+  };
+  S.annotateElecRoom = function (floor, customText) {
+    S.clearElecBadge();
+    const D = E() && E().data;
+    const p = D && (D.panels || []).find(x => x.floor === floor);
+    const rm = (M.rooms || []).find(r => r.floor === floor && /配电间|强电/.test(r.use || ''));
+    const px = p ? p.x : (rm ? (rm.x0 + rm.x1) / 2 : 16);
+    const py = p ? p.y : (rm ? (rm.y0 + rm.y1) / 2 : 18);
+    const fl = (M.floors || []).find(f => f.level === floor) || { elev: 0 };
+    const baseZ = (fl.elev || 0);
+    const g = new THREE.Group();
+    g.name = 'elec-badge';
+    g.userData.floor = floor;
+
+    // 竖向高光定位标杆 + 底座光环
+    const pinGeo = new THREE.CylinderGeometry(0.035, 0.035, 2.8, 10);
+    const pinMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.92, depthTest: false });
+    const pin = new THREE.Mesh(pinGeo, pinMat);
+    pin.position.set(px, baseZ + 1.8, -py);
+    pin.renderOrder = 18;
+    g.add(pin);
+
+    const ringGeo = new THREE.RingGeometry(0.32, 0.52, 24);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthTest: false });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.set(px, baseZ + 0.08, -py);
+    ring.renderOrder = 18;
+    g.add(ring);
+
+    // 清晰高对比度 3D 标注气泡牌
+    const label = customText || ('⚡ ' + floor + 'F 强电配电间 (' + (p ? p.id : ('AL-' + floor)) + ')');
+    const cv = document.createElement('canvas');
+    cv.width = 512; cv.height = 96;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(8, 10, 496, 76, 38) : ctx.fillRect(8, 10, 496, 76);
+    ctx.fill();
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.fillStyle = '#fef3c7';
+    ctx.font = 'bold 34px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 256, 49);
+    const tex = new THREE.CanvasTexture(cv);
+    tex.anisotropy = 4;
+    const sm = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+    const sp = new THREE.Sprite(sm);
+    sp.position.set(px, baseZ + 3.65, -py);
+    sp.scale.set(5.4, 1.02, 1);
+    sp.renderOrder = 25;
+    g.add(sp);
+
+    scene.add(g);
+    panelBadgeG = g;
+    return g;
+  };
+
+  /* 严格按当前楼层同步所有悬浮叠加层（门窗高亮框、改线、净距框、配电间标注等），杜绝其他楼层内容浮空残留 */
+  function syncFloorOverlays(lv) {
+    const ok = obj => {
+      if (!obj) return;
+      const fl = obj.userData && obj.userData.floor;
+      if (fl) obj.visible = (!lv || fl === lv);
+    };
+    ok(doorMark);
+    ok(selOpenG);
+    ok(clrGroup);
+    ok(eHitG);
+    ok(panelBadgeG);
+    if (typeof rerouteG !== 'undefined' && rerouteG) {
+      rerouteG.children.forEach(c => ok(c));
+    }
+  }
+
   S.isolateFloor = function (level) {
     floorOnly = level || 0;
     /* 回到"全楼"= 退出打通/开门那种特殊视图，管子的半透明也该跟着恢复 */
@@ -587,6 +1056,7 @@
     applyBody();
     if (D() && D().apply) D().apply();
     syncPanels();
+    syncFloorOverlays(floorOnly || S.focus || 0);
   };
   S.floorIsolated = () => floorOnly;
 
@@ -622,6 +1092,7 @@
     /* 配电箱按楼层跟着走：切到 2F 就只留 2F 那只箱子。
        少了这一步，从 2F 切到 3F 时 2F 的箱子还挂在半空中。 */
     syncPanels();
+    syncFloorOverlays(level || 0);
     labelLive = [];
     floorGroups.forEach(f => {
       const on = level !== 0 && f.level === level;
@@ -676,7 +1147,96 @@
     hl.traverse(o => { if (o.geometry) o.geometry.dispose(); });
     hl = null;
   }
-  S.clearHighlight = disposeHl;
+  
+  /* 分专业管线高亮与无关管线半透明化：查询某一专业影响时，其余专业管网压低至 14% 透明度，受影响管段突出发光 */
+  const SYS_HL_COL = { hvac: 0x18c47a, water: 0x1a8cff, medgas: 0x00d2b4, weak: 0x9366ff };
+  S.focusMepSystem = function (activeSys, affectedIds) {
+    const idSet = {};
+    (affectedIds || []).forEach(id => { idSet[id] = true; });
+    const hasIds = Object.keys(idSet).length > 0;
+    (reg.duct || []).forEach(mesh => {
+      const d = mesh.userData && mesh.userData.data;
+      if (!d) return;
+      if (!mesh.userData._origMat) mesh.userData._origMat = mesh.material;
+      const dsys = d.system || 'hvac';
+      const isActiveSys = !activeSys || dsys === activeSys;
+      const isHit = hasIds ? !!idSet[d.id] : isActiveSys;
+      if (!isActiveSys) {
+        if (!mesh.userData._dimMat) {
+          const dm = mesh.userData._origMat.clone();
+          dm.transparent = true; dm.opacity = 0.14; dm.depthWrite = false;
+          mesh.userData._dimMat = dm;
+        }
+        mesh.material = mesh.userData._dimMat;
+        mesh.renderOrder = 1;
+      } else if (isHit && activeSys && activeSys !== 'elec') {
+        const hlCol = SYS_HL_COL[dsys] || 0x18c47a;
+        const hm = mesh.userData._origMat.clone();
+        hm.transparent = false; hm.opacity = 1.0;
+        hm.emissive = new THREE.Color(hlCol);
+        hm.emissiveIntensity = 0.55;
+        mesh.material = hm;
+        mesh.renderOrder = 6;
+      } else {
+        mesh.material = mesh.userData._origMat;
+        mesh.renderOrder = 2;
+      }
+    });
+    (reg.valve || []).forEach(mesh => {
+      const v = mesh.userData && mesh.userData.data;
+      if (!v || !v._mat) return;
+      const vsys = v.system || 'hvac';
+      const same = !activeSys || vsys === activeSys;
+      v._mat.transparent = !same;
+      v._mat.opacity = same ? 1.0 : 0.14;
+      v._mat.needsUpdate = true;
+    });
+    // 强电/弱电联动半透明：查询水/暖/气/弱电时压低全部强电至 14%；查询强电特定回路时压低非受影响强电分路至 14%
+    const dimElecMat = (m, isKeep) => {
+      if (!m) return;
+      m.transparent = true;
+      m.opacity = isKeep ? 0.96 : 0.14;
+      m.depthWrite = isKeep;
+      m.needsUpdate = true;
+    };
+    Object.keys(eByCirc).forEach(cid => {
+      const it = eByCirc[cid];
+      const keep = !activeSys || (activeSys === 'elec' && (!hasIds || !!idSet[cid]));
+      dimElecMat(it.mat, keep);
+      if (it.term && it.term.material) dimElecMat(it.term.material, keep);
+    });
+    if (eIsoG) {
+      eIsoG.children.forEach(m => {
+        const cid = m.userData && m.userData.circ;
+        const keep = !activeSys || (activeSys === 'elec' && (!hasIds || !!idSet[cid]));
+        dimElecMat(m.material, keep);
+      });
+    }
+  };
+  S.resetMepHighlight = function () {
+    (reg.duct || []).forEach(mesh => {
+      if (mesh.userData && mesh.userData._origMat) {
+        mesh.material = mesh.userData._origMat;
+        mesh.renderOrder = 2;
+      }
+    });
+    (reg.valve || []).forEach(mesh => {
+      const v = mesh.userData && mesh.userData.data;
+      if (v && v._mat) { v._mat.transparent = false; v._mat.opacity = 1.0; v._mat.needsUpdate = true; }
+    });
+    Object.keys(eByCirc).forEach(cid => {
+      const it = eByCirc[cid];
+      if (it.mat) { it.mat.opacity = 0.95; it.mat.depthWrite = true; it.mat.needsUpdate = true; }
+      if (it.term && it.term.material) { it.term.material.opacity = 1.0; it.term.material.depthWrite = true; it.term.material.needsUpdate = true; }
+    });
+    if (eIsoG) {
+      eIsoG.children.forEach(m => {
+        if (m.material) { m.material.opacity = 1.0; m.material.depthWrite = true; m.material.needsUpdate = true; }
+      });
+    }
+  };
+
+  S.clearHighlight = function () { disposeHl(); if (S.resetMepHighlight) S.resetMepHighlight(); if (S.clearElecBadge) S.clearElecBadge(); };
 
   /* 房间高亮。
      默认**只描一圈边**，不铺色块、不画光柱 —— 用户原话"去掉房间打通后的绿色区块"：
@@ -687,26 +1247,33 @@
   S.highlightRoom = function (room, color, opt) {
     disposeHl();
     const o = opt || {};
+    const fillOp = o.fill != null ? o.fill : 0.30;
     const c = new THREE.Color(color || 0x10a394);
     const g = new THREE.Group();
-    const geo = new THREE.BoxGeometry((room.x1 - room.x0) * .96, .05, (room.y1 - room.y0) * .96);
+    const rw = Math.max(0.4, (room.x1 - room.x0) * .96);
+    const rd = Math.max(0.4, (room.y1 - room.y0) * .96);
+    const rx = (room.x0 + room.x1) / 2, rz = -(room.y0 + room.y1) / 2;
+    const geo = new THREE.BoxGeometry(rw, .06, rd);
     let m = null;
-    if (o.fill > 0) {
-      m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: o.fill, depthWrite: false }));
-      m.position.set((room.x0 + room.x1) / 2, room.elev + .04, -(room.y0 + room.y1) / 2);
+    if (fillOp > 0) {
+      m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+        color: c, emissive: c, emissiveIntensity: 0.85, roughness: 0.25, metalness: 0.05,
+        transparent: true, opacity: fillOp, depthWrite: false
+      }));
+      m.position.set(rx, room.elev + .05, rz);
       g.add(m);
     }
-    const line = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: c, transparent: true, opacity: .95 }));
-    line.position.set((room.x0 + room.x1) / 2, room.elev + .04, -(room.y0 + room.y1) / 2);
+    const line = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: c, transparent: true, opacity: 1.0 }));
+    line.position.set(rx, room.elev + .06, rz);
     g.add(line);
     let beam = null;
     if (o.beam) {
       beam = new THREE.Mesh(new THREE.CylinderGeometry(.05, .05, 2.4, 6, 1, true),
         new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: .3, depthWrite: false, side: THREE.DoubleSide }));
-      beam.position.set((room.x0 + room.x1) / 2, room.elev + 1.2, -(room.y0 + room.y1) / 2);
+      beam.position.set(rx, room.elev + 1.2, rz);
       g.add(beam);
     }
-    g.userData = { m, line, beam, fill: o.fill || 0 };
+    g.userData = { m, line, beam, fill: fillOp, glow: true };
     scene.add(g); hl = g;
   };
 
@@ -726,24 +1293,49 @@
     disposeHl();
     if (!rooms || !rooms.length) return;
     const g = new THREE.Group();
-    const c = new THREE.Color(color || 0xe08a2b);
-    rooms.forEach(r => {
-      const geo = new THREE.BoxGeometry((r.x1 - r.x0) * .96, .04, (r.y1 - r.y0) * .96);
-      const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: .34, depthWrite: false }));
-      m.position.set((r.x0 + r.x1) / 2, r.elev + .05, -(r.y0 + r.y1) / 2);
-      g.add(m);
-      const line = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: c, opacity: .9, transparent: true }));
-      line.position.copy(m.position); g.add(line);
+    const c = new THREE.Color(color || 0x00d4aa);
+    const bright = c.clone().lerp(new THREE.Color(0xffffff), 0.25);
+    const padMat = new THREE.MeshBasicMaterial({
+      color: c, transparent: true, opacity: 0.50, depthWrite: false, side: THREE.DoubleSide
     });
+    const borderMat = new THREE.MeshBasicMaterial({
+      color: bright, transparent: true, opacity: 0.95, depthWrite: false
+    });
+    rooms.forEach(r => {
+      const rw = Math.max(0.4, (r.x1 - r.x0) * .95);
+      const rd = Math.max(0.4, (r.y1 - r.y0) * .95);
+      const rx = (r.x0 + r.x1) / 2, rz = -(r.y0 + r.y1) / 2;
+      const y = (r.elev || 0) + 0.085;
+      // 1. 高亮发光地板主面（不受阴影压暗，清晰高亮选中整个房间地板）
+      const pad = new THREE.Mesh(new THREE.PlaneGeometry(rw, rd), padMat);
+      pad.rotation.x = -Math.PI / 2;
+      pad.position.set(rx, y, rz);
+      pad.renderOrder = 25;
+      g.add(pad);
+      // 2. 四周 0.16m 宽强发光灯带边框，多房间一眼可辨
+      const bw = 0.16, bh = 0.05;
+      [
+        [rw, bh, bw, rx, y + 0.02, rz - rd / 2 + bw / 2],
+        [rw, bh, bw, rx, y + 0.02, rz + rd / 2 - bw / 2],
+        [bw, bh, rd, rx - rw / 2 + bw / 2, y + 0.02, rz],
+        [bw, bh, rd, rx + rw / 2 - bw / 2, y + 0.02, rz]
+      ].forEach(p => {
+        const b = new THREE.Mesh(new THREE.BoxGeometry(p[0], p[1], p[2]), borderMat);
+        b.position.set(p[3], p[4], p[5]);
+        b.renderOrder = 26;
+        g.add(b);
+      });
+    });
+    g.userData = { glow: true, count: rooms.length };
     scene.add(g); hl = g;
   };
 
   /* ---------------- 路由高亮（一段或多段风管） ---------------- */
   let routeOn = [];
-  const routeMat = new THREE.MeshStandardMaterial({ color: 0xff8a1e, roughness: .35, metalness: .1 });
-  routeMat.emissive = new THREE.Color(0x7a3b00);
+  const routeMat = new THREE.MeshStandardMaterial({ color: 0x00f0ff, roughness: .22, metalness: .1 });
+  routeMat.emissive = new THREE.Color(0x00b8d4); routeMat.emissiveIntensity = 1.15;
   // 穿过吊顶也能看见的"透视"层
-  const routeGhost = new THREE.MeshBasicMaterial({ color: 0xffa040, transparent: true, opacity: .5, depthTest: false, depthWrite: false });
+  const routeGhost = new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: .62, depthTest: false, depthWrite: false });
   S.clearRoute = function () {
     routeOn.forEach(it => {
       if (it.ghost) { if (it.ghost.parent) it.ghost.parent.remove(it.ghost); }
@@ -1038,7 +1630,7 @@
   /* ---------------- 展示层开关 ---------------- */
   S.setCeiling = function (on) { if (D() && D().setCeiling) D().setCeiling(on); };
   S.setFurniture = function (on) { if (D() && D().setFurniture) D().setFurniture(on); };
-  S.setFlow = function (on) { if (D() && D().setFlow) D().setFlow(on); };
+  S.setFlow = function (on, sys, hitIds) { if (D() && D().setFlow) D().setFlow(on, sys, hitIds); };
 
   S.rebuildWall = function (wall) {
     const old = wallMeshById[wall.id];
@@ -1423,12 +2015,16 @@
         if (!m) return;
         if (!keep) { hideIf(m); return; }
         const [lo, hi, L] = spanOnWall(w);
-        if (hi - lo >= L - .08) { m.visible = true; return; }   // 本来就在房间范围内
+        const isFrontCutaway = (room.sides && (w.id === room.sides.south || w.id === room.sides.east));
+        const baseMat = w.kind === 'ext' ? f.mats.wallExt : f.mats.wallInt;
+        const cutMat = isFrontCutaway ? baseMat.clone() : baseMat;
+        if (isFrontCutaway) { cutMat.transparent = true; cutMat.opacity = 0.18; cutMat.depthWrite = false; }
+        if (hi - lo >= L - .08 && !isFrontCutaway) { m.visible = true; return; }
         hideIf(m);
         const geo = boxGeo(wallBoxes(w, [lo, hi]));
-        const seg = new THREE.Mesh(geo, w.kind === 'ext' ? f.mats.wallExt : f.mats.wallInt);
+        const seg = new THREE.Mesh(geo, cutMat);
         seg.userData = { kind: 'wallseg', data: w, floor: w.floor };
-        addEdges(seg, geo, edgeMat);
+        if (!isFrontCutaway) addEdges(seg, geo, edgeMat);
         f.g.add(seg); isoTemp.push(seg);
       });
       // 门：开在这间房的墙上才留。不能只看 d.rooms —— 那是跟着整面长墙继承的，
@@ -1515,7 +2111,7 @@
   /* ---------------- 阀件 ---------------- */
   S.setValve = function (v, open) {
     v.open = open;
-    if (v._mat) v._mat.color.set(open ? COL.valveOpen : COL.valveClosed);
+    if (v._mat) { const oc = v.system === 'water' ? COL.valveWater : v.system === 'medgas' ? COL.valveMedgas : COL.valveOpen; v._mat.color.set(open ? oc : COL.valveClosed); }
     if (D() && D().touch) D().touch();          // 阀一动，流向箭头要重算
   };
 
@@ -1637,10 +2233,111 @@
   function hideTip() { const el = document.getElementById('tip'); if (el) el.classList.remove('show'); }
   S.hideTip = hideTip;
 
+  /* ---------------- 3D 键盘漫游 (WASD/Shift/Q/E) + Ctrl 沿指针旋转 ---------------- */
+  const navKeys = Object.create(null);
+  let navPrevT = 0;
+  let ctrlOrbit = null;
+  const _navFwd = new THREE.Vector3(), _navRight = new THREE.Vector3(), _navMove = new THREE.Vector3();
+  const _navUp = new THREE.Vector3(0, 1, 0), _navOff = new THREE.Vector3(), _navSph = new THREE.Spherical();
+  const _ctrlPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), _ctrlPt = new THREE.Vector3();
+
+  function isTypingTarget(el) {
+    if (!el) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }
+  function onNavKeyDown(e) {
+    if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+    if (e.metaKey || e.altKey) return;
+    const k = (e.key || '').toLowerCase();
+    if (k === 'w' || k === 'a' || k === 's' || k === 'd' || k === 'q' || k === 'e' || k === 'shift') {
+      navKeys[k] = true;
+    }
+  }
+  function onNavKeyUp(e) {
+    const k = (e.key || '').toLowerCase();
+    if (k in navKeys) navKeys[k] = false;
+  }
+  function pickCursor3D(e) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    ptr.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+    raycaster.setFromCamera(ptr, camera);
+    const meshes = [];
+    floorGroups.forEach(fg => {
+      if (!fg.g || !fg.g.visible) return;
+      fg.g.traverse(o => { if (o.isMesh && o.visible) meshes.push(o); });
+    });
+    const hits = raycaster.intersectObjects(meshes, false);
+    if (hits && hits.length) return hits[0].point.clone();
+    const fl = S.focus ? (M.floors || []).find(f => f.level === S.focus) : null;
+    _ctrlPlane.constant = -(fl ? (fl.elev || 0) : (controls.target.y || 0));
+    if (raycaster.ray.intersectPlane(_ctrlPlane, _ctrlPt)) return _ctrlPt.clone();
+    return controls.target.clone();
+  }
+  function onCtrlOrbitDown(e) {
+    if (!e.ctrlKey || e.button !== 0) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    anim = null;
+    const pivot = pickCursor3D(e);
+    controls.target.copy(pivot);
+    ctrlOrbit = { pivot: pivot, lastX: e.clientX, lastY: e.clientY };
+    renderer.domElement.style.cursor = 'grabbing';
+  }
+  function onCtrlOrbitMove(e) {
+    if (!ctrlOrbit) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const dx = e.clientX - ctrlOrbit.lastX;
+    const dy = e.clientY - ctrlOrbit.lastY;
+    ctrlOrbit.lastX = e.clientX;
+    ctrlOrbit.lastY = e.clientY;
+    _navOff.copy(camera.position).sub(ctrlOrbit.pivot);
+    _navSph.setFromVector3(_navOff);
+    _navSph.theta -= dx * 0.0065;
+    _navSph.phi = Math.max(0.06, Math.min(Math.PI * 0.495, _navSph.phi - dy * 0.0065));
+    _navOff.setFromSpherical(_navSph);
+    camera.position.copy(ctrlOrbit.pivot).add(_navOff);
+    controls.target.copy(ctrlOrbit.pivot);
+    camera.lookAt(ctrlOrbit.pivot);
+  }
+  function onCtrlOrbitUp(e) {
+    if (!ctrlOrbit) return;
+    ctrlOrbit = null;
+    renderer.domElement.style.cursor = 'grab';
+  }
+  function tickNavKeys(t) {
+    const dt = navPrevT ? Math.min(0.05, Math.max(0.001, (t - navPrevT) / 1000)) : 0.016;
+    navPrevT = t;
+    const f = (navKeys.w ? 1 : 0) - (navKeys.s ? 1 : 0);
+    const r = (navKeys.d ? 1 : 0) - (navKeys.a ? 1 : 0);
+    const u = (navKeys.q ? 1 : 0) - (navKeys.e ? 1 : 0);
+    if (!f && !r && !u) return;
+    anim = null;
+    camera.getWorldDirection(_navFwd);
+    _navFwd.y = 0;
+    if (_navFwd.lengthSq() < 1e-6) _navFwd.set(0, 0, -1);
+    _navFwd.normalize();
+    _navRight.crossVectors(_navFwd, _navUp).normalize();
+    const dist = Math.max(4, camera.position.distanceTo(controls.target));
+    const baseSpd = Math.max(6, Math.min(28, dist * 0.48));
+    const spd = baseSpd * (navKeys.shift ? 2.8 : 1.0);
+    _navMove.set(0, 0, 0);
+    if (f) _navMove.addScaledVector(_navFwd, f);
+    if (r) _navMove.addScaledVector(_navRight, r);
+    if (u) _navMove.addScaledVector(_navUp, u);
+    if (_navMove.lengthSq() > 0) {
+      _navMove.normalize().multiplyScalar(spd * dt);
+      camera.position.add(_navMove);
+      controls.target.add(_navMove);
+    }
+  }
+
   /* ---------------- 循环 ---------------- */
   function loop() {
     requestAnimationFrame(loop);
     const t = performance.now();
+    tickNavKeys(t);
     if (anim) {
       const k = Math.min(1, (t - anim.t0) / anim.ms);
       const e = 1 - Math.pow(1 - k, 3);
@@ -1687,6 +2384,7 @@
     const g = new THREE.Group();
     g.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: ok ? .12 : .34, depthWrite: false })));
     g.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: c })));
+    g.userData.floor = wall.floor;
     scene.add(g); doorMark = g;
   };
 
@@ -1715,6 +2413,7 @@
     const cx = ax + ux * at, cy = ay + uy * at, cz = wall.base + z0 + h / 2;
     const g = new THREE.Group();
     g.name = 'opening-hl';
+    g.userData.floor = wall.floor;
     /* 淡色块：整扇门窗的"面" */
     const geo = boxGeo([{ size: [w + pad * 2, h + pad * 2, th], matrix: frame(cx, cy, cz, ux, uy) }]);
     const m = new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: .18, depthWrite: false, side: THREE.DoubleSide });
@@ -1967,13 +2666,13 @@
     const f = floorGroups.find(q => q.level === floor);
     if (!f) return;
     const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-    const w = Math.max(x1 - x0, 8), d = Math.max(y1 - y0, 8);
+    const w = Math.max(x1 - x0, 3.8), d = Math.max(y1 - y0, 3.8);
     const asp = camera.aspect || 1.4;
     const fov = camera.fov * Math.PI / 180;
-    const need = Math.max(w / Math.max(asp, .62), d * 1.45) * 1.12;
-    const D = Math.min(80, Math.max(15, need / (2 * Math.tan(fov / 2)) * 1.15));
-    const t = new THREE.Vector3(cx, f.elev + .55, -cy);
-    const p = t.clone().add(new THREE.Vector3(.12, .82, .57).normalize().multiplyScalar(D));
+    const need = Math.max(w / Math.max(asp, .65), d * 1.32) * 1.08;
+    const D = Math.min(64, Math.max(7.8, need / (2 * Math.tan(fov / 2)) * 1.12));
+    const t = new THREE.Vector3(cx, f.elev + .85, -cy);
+    const p = t.clone().add(new THREE.Vector3(.22, .74, .64).normalize().multiplyScalar(D));
     if (animate === false) { camera.position.copy(p); controls.target.copy(t); controls.update(); }
     else flyTo(p, t, 720);
   };
@@ -2002,8 +2701,10 @@
       const circ = D ? (D.circuits.find(c => c.id === id) || {}) : {};
       const okFloor = !eFloorOnly || circ.floor === eFloorOnly;
       const okSolo = !eSoloCid || id === eSoloCid;
-      it.mesh.visible = okFloor && okSolo;
-      if (it.glow) it.glow.visible = !!(eSoloCid && okSolo && okFloor);
+      const okKind = !cOff.kind[circ.kind];
+      it.mesh.visible = okFloor && okSolo && okKind;
+      if (it.term) it.term.visible = okFloor && okSolo && okKind;
+      if (it.glow) it.glow.visible = !!(eSoloCid && okSolo && okFloor && okKind);
     });
   }
   S.conduitFloor = () => eFloorOnly;
@@ -2139,7 +2840,7 @@
   function eJointItem(j) {
     if (!j) return null;
     const el = ((M.floors.find(f => f.level === j.floor) || {}).elev) || 0;
-    const r = j.r || 0.12;
+    const r = Math.min(0.058, Math.max(0.032, (j.r || 0.055) * 0.52));
     return {
       size: [r, r, Math.min(r, j.d || r)],
       matrix: frame(j.x, j.y, el + j.z, 1, 0),
@@ -2216,7 +2917,7 @@
 
   /* 按分路建一批盒子 */
   function eBuild() {
-    eDispose(eRoot); eRoot = null; eByCirc = {};
+    eDispose(eRoot); eRoot = null; eByCirc = {}; S.roomTerminals = {};
     eDispose(eIsoG); eIsoG = null;          // 隔离组里放的是旧线管对象，重建后必须扔
     if (!E() || !E().data) return;
     const D = E().data;
@@ -2247,7 +2948,187 @@
       glow.renderOrder = 6;
       glow.visible = false;
       root.add(glow);
-      eByCirc[cid] = { mat: mat, glow: glow, mesh: mesh };
+      // 为每个回路补充真实末端终端设备与物理连接支管，并严格避开全部门洞与窗洞（零碰撞）
+      if (!S.roomTerminals) S.roomTerminals = {};
+      const termItems = [];
+      const flObj = M.floors.find(f => f.level === circ.floor) || { elev: 0, height: 3.9 };
+      const elv = flObj.elev || 0;
+      const fH = flObj.height || 3.9;
+      const flDoors = (M.doors || []).filter(d => d.floor === circ.floor && d.pos);
+      const flWins = (M.windows || []).filter(w => w.floor === circ.floor && w.pos);
+      const wallIsH = {};
+      (M.walls || []).forEach(w => {
+        if (w.floor === circ.floor && w.p1 && w.p2) wallIsH[w.id] = Math.abs(w.p2[0] - w.p1[0]) > Math.abs(w.p2[1] - w.p1[1]);
+      });
+      const hitsOpening = (wx, wy, zLo, zHi) => {
+        // zLo/zHi 统一换算为本层相对标高（扣除楼层标高 elv），避免 2~5F 因绝对标高大于门窗高度而漏判
+        const rzLo = zLo > elv - 0.5 ? (zLo - elv) : zLo;
+        const rzHi = zHi > elv - 0.5 ? (zHi - elv) : zHi;
+        for (let i = 0; i < flDoors.length; i++) {
+          const d = flDoors[i];
+          const isH = d.wall && (d.wall in wallIsH) ? wallIsH[d.wall] : false;
+          const halfW = (d.w || 1.2) / 2 + 0.28;
+          const hitXY = isH
+            ? (Math.abs(d.pos[1] - wy) < 0.36 && Math.abs(d.pos[0] - wx) < halfW)
+            : (Math.abs(d.pos[0] - wx) < 0.36 && Math.abs(d.pos[1] - wy) < halfW);
+          if (hitXY && rzLo < (d.h || 2.2) + 0.12 && rzHi > -0.05) return true;
+        }
+        for (let i = 0; i < flWins.length; i++) {
+          const w = flWins[i];
+          const isH = w.wall && (w.wall in wallIsH) ? wallIsH[w.wall] : false;
+          const halfW = (w.w || 1.5) / 2 + 0.28;
+          const hitXY = isH
+            ? (Math.abs(w.pos[1] - wy) < 0.36 && Math.abs(w.pos[0] - wx) < halfW)
+            : (Math.abs(w.pos[0] - wx) < 0.36 && Math.abs(w.pos[1] - wy) < halfW);
+          const ws = w.sill || 0.9, wh = w.h || 1.5;
+          if (hitXY && rzLo < ws + wh + 0.14 && rzHi > ws - 0.14) return true;
+        }
+        return false;
+      };
+      const findClearWallY = (rm, wx, wantY, zLo, zHi) => {
+        const yMin = rm.y0 + 0.38, yMax = rm.y1 - 0.38;
+        if (yMax <= yMin) return null;
+        const cands = [Math.min(yMax, Math.max(yMin, wantY))];
+        for (let off = 0.35; off <= (yMax - yMin); off += 0.35) {
+          if (wantY + off <= yMax) cands.push(wantY + off);
+          if (wantY - off >= yMin) cands.push(wantY - off);
+        }
+        for (let i = 0; i < cands.length; i++) {
+          if (!hitsOpening(wx, cands[i], zLo, zHi)) return cands[i];
+        }
+        return null;
+      };
+      const regTerm = (rid, label, x, y, z) => {
+        (S.roomTerminals[rid] = S.roomTerminals[rid] || []).push({ label, kind: circ.kind, circ: circ.id, floor: circ.floor, x, y, z });
+      };
+      const circConds = (D.conduits || []).filter(c => c.circuit === cid && c.a && c.b);
+      // 辅助函数：把两点间按直角折线无缝连上（零断口）
+      const addWireSeg = (p0, p1, colRgb, thick) => {
+        const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+        const L = Math.hypot(dx, dy, dz);
+        if (L < 0.03) return;
+        const mx = (p0[0] + p1[0]) / 2, my = (p0[1] + p1[1]) / 2, mz = (p0[2] + p1[2]) / 2;
+        if (Math.abs(dz) >= Math.abs(dx) && Math.abs(dz) >= Math.abs(dy)) {
+          termItems.push({ size: [thick, L, thick], matrix: frame(mx, my, mz, 1, 0), c: colRgb, uvp: { axis: 1, flip: dz < 0, len: L } });
+        } else {
+          const hl = Math.hypot(dx, dy) || 1;
+          termItems.push({ size: [L, thick, thick], matrix: frame(mx, my, mz, dx / hl, dy / hl), c: colRgb, uvp: { axis: 0, flip: false, len: L } });
+        }
+      };
+      // 找到本回路距离目标房间最近的真实主干/支管接驳点，保证端侧连线 100% 接回干线
+      const nearestAnchor = (tx, ty, tz) => {
+        let best = null, bestD = 1e9;
+        for (let i = 0; i < circConds.length; i++) {
+          const c = circConds[i];
+          const vx = c.b[0] - c.a[0], vy = c.b[1] - c.a[1], vz = (c.b[2] || tz) - (c.a[2] || tz);
+          const l2 = vx * vx + vy * vy + vz * vz;
+          let u = l2 > 1e-6 ? (((tx - c.a[0]) * vx + (ty - c.a[1]) * vy + (tz - (c.a[2] || tz)) * vz) / l2) : 0;
+          u = Math.max(0, Math.min(1, u));
+          const px = c.a[0] + u * vx, py = c.a[1] + u * vy, pz = (c.a[2] || tz) + u * vz;
+          const d = Math.hypot(px - tx, py - ty, (pz - tz) * 0.5);
+          if (d < bestD) { bestD = d; best = [px, py, pz]; }
+        }
+        return (best && bestD < 12.0) ? best : null;
+      };
+      const addJBox = (x, y, z) => {
+        termItems.push({ size: [0.056, 0.056, 0.056], matrix: frame(x, y, z, 1, 0), c: [0.78, 0.80, 0.84] });
+      };
+
+      (circ.rooms || []).forEach(rid => {
+        const rm = (M.rooms || []).find(r => r.id === rid);
+        if (!rm || rm.zone === 'core') return;
+        const rcx = (rm.x0 + rm.x1) / 2, rcy = (rm.y0 + rm.y1) / 2;
+        if (circ.kind === 'light') {
+          const cz = elv + Math.min(fH - 0.55, 2.90);
+          const colL = [0.95, 0.72, 0.18];
+          // 优先选西墙无门窗段，若西墙整面受阻则自动切东墙
+          let wx = rm.x0 + 0.10, wDir = 1;
+          let swY = findClearWallY(rm, wx, rcy - 0.55, elv + 1.15, elv + 2.95);
+          if (swY == null) {
+            wx = rm.x1 - 0.10; wDir = -1;
+            swY = findClearWallY(rm, wx, rcy - 0.55, elv + 1.15, elv + 2.95);
+          }
+          // 0) 从本回路干管接驳点连到房间顶面中心接线盒（彻底消除干线与灯具间的断口）
+          const anc = nearestAnchor(rcx, rcy, cz);
+          if (anc) {
+            if (Math.abs(anc[2] - cz) > 0.04 && !hitsOpening(anc[0], anc[1], Math.min(anc[2], cz), Math.max(anc[2], cz))) addWireSeg(anc, [anc[0], anc[1], cz], colL, 0.022);
+            addWireSeg([anc[0], anc[1], cz], [anc[0], rcy, cz], colL, 0.022);
+            addWireSeg([anc[0], rcy, cz], [rcx, rcy, cz], colL, 0.022);
+            addJBox(anc[0], rcy, cz);
+          }
+          // 1) 吸顶 LED 平板灯终端 + 顶面水平 JDG20 连接支管（灯盒 → 墙顶）
+          addWireSeg([rcx, rcy, cz], [wx, rcy, cz], colL, 0.022);
+          termItems.push({ size: [0.06, 0.08, 0.06], matrix: frame(rcx, rcy, cz + 0.03, 1, 0), c: [0.85, 0.85, 0.85] });
+          termItems.push({ size: [0.56, 0.032, 0.56], matrix: frame(rcx, rcy, cz - 0.02, 1, 0), c: [1.0, 0.98, 0.86] });
+          regTerm(rid, 'LED吸顶灯盘', rcx, rcy, cz);
+          // 2) 沿墙顶水平支管 (wx,rcy,cz)→(wx,swY,cz) + 垂直引下管→86型灯控开关（完整闭合零断口）
+          if (swY != null) {
+            const swZ = elv + 1.30;
+            if (Math.abs(swY - rcy) > 0.04) {
+              addJBox(wx, rcy, cz);
+              addWireSeg([wx, rcy, cz], [wx, swY, cz], colL, 0.022);
+            }
+            addJBox(wx, swY, cz);
+            addWireSeg([wx, swY, cz], [wx, swY, swZ], colL, 0.022);
+            termItems.push({ size: [0.032, 0.086, 0.086], matrix: frame(wx + wDir * 0.015, swY, swZ, 1, 0), c: [0.98, 0.98, 1.0] });
+            termItems.push({ size: [0.036, 0.048, 0.042], matrix: frame(wx + wDir * 0.018, swY, swZ, 1, 0), c: [0.92, 0.76, 0.25] });
+            regTerm(rid, '86型灯控开关', wx, swY, swZ);
+          }
+        } else if (circ.kind === 'socket') {
+          const sz = elv + 0.32;
+          const busZ = elv + Math.min(fH - 0.55, 2.72);
+          const colS = [0.24, 0.62, 0.92];
+          [[rm.x0 + 0.10, 1], [rm.x1 - 0.10, -1]].forEach(([sx, dir]) => {
+            // 整条竖向下引管 (sz..busZ) 都避开门窗，确保 0 碰撞且完整连到上方干管
+            const sy = findClearWallY(rm, sx, rcy, sz - 0.10, busZ + 0.05);
+            if (sy == null) return;
+            const anc = nearestAnchor(sx, sy, busZ);
+            if (anc) {
+              if (Math.abs(anc[2] - busZ) > 0.04 && !hitsOpening(anc[0], anc[1], Math.min(anc[2], busZ), Math.max(anc[2], busZ))) addWireSeg(anc, [anc[0], anc[1], busZ], colS, 0.024);
+              addWireSeg([anc[0], anc[1], busZ], [sx, anc[1], busZ], colS, 0.024);
+              addWireSeg([sx, anc[1], busZ], [sx, sy, busZ], colS, 0.024);
+            }
+            addJBox(sx, sy, busZ);
+            addWireSeg([sx, sy, busZ], [sx, sy, sz], colS, 0.024);
+            termItems.push({ size: [0.032, 0.086, 0.086], matrix: frame(sx + dir * 0.012, sy, sz, 1, 0), c: [0.98, 0.98, 1.0] });
+            termItems.push({ size: [0.036, 0.032, 0.046], matrix: frame(sx + dir * 0.016, sy, sz, 1, 0), c: [0.22, 0.56, 0.88] });
+            regTerm(rid, '86型五孔插座', sx, sy, sz);
+          });
+        } else if (circ.kind === 'power') {
+          const pz = elv + 2.35;
+          const busZ = elv + Math.min(fH - 0.55, 2.82);
+          const colP = [0.90, 0.32, 0.32];
+          let px = rm.x0 + 0.10, pDir = 1;
+          let py = findClearWallY(rm, px, rcy, pz - 0.15, busZ + 0.08);
+          if (py == null) { px = rm.x1 - 0.10; pDir = -1; py = findClearWallY(rm, px, rcy, pz - 0.15, busZ + 0.08); }
+          if (py != null) {
+            const anc = nearestAnchor(px, py, busZ);
+            if (anc) {
+              if (Math.abs(anc[2] - busZ) > 0.04 && !hitsOpening(anc[0], anc[1], Math.min(anc[2], busZ), Math.max(anc[2], busZ))) addWireSeg(anc, [anc[0], anc[1], busZ], colP, 0.028);
+              addWireSeg([anc[0], anc[1], busZ], [px, anc[1], busZ], colP, 0.028);
+              addWireSeg([px, anc[1], busZ], [px, py, busZ], colP, 0.028);
+            }
+            addJBox(px, py, busZ);
+            addWireSeg([px, py, busZ], [px, py, pz], colP, 0.028);
+            termItems.push({ size: [0.052, 0.18, 0.14], matrix: frame(px + pDir * 0.025, py, pz, 1, 0), c: [0.96, 0.88, 0.88] });
+            regTerm(rid, '动力隔离开关箱', px, py, pz);
+          }
+        }
+      });
+      let tMesh = null;
+      if (termItems.length) {
+        const tMat = new THREE.MeshStandardMaterial({
+          color: circ.kind === 'light' ? 0xfff8dc : 0xf8fafc,
+          emissive: circ.kind === 'light' ? new THREE.Color(0xffe082) : col.clone().multiplyScalar(0.25),
+          emissiveIntensity: circ.on !== false ? (circ.kind === 'light' ? 0.72 : 0.35) : 0.0,
+          roughness: 0.3, metalness: 0.1, vertexColors: true, transparent: true, opacity: 1.0
+        });
+        tMesh = new THREE.Mesh(boxGeo(termItems), tMat);
+        tMesh.userData = { kind: 'conduit', circ: cid, floor: circ.floor, isTerminal: true };
+        tMesh.renderOrder = 3;
+        root.add(tMesh);
+      }
+      eByCirc[cid] = { mat: mat, glow: glow, mesh: mesh, term: tMesh };
     });
     root.visible = eOn;
     scene.add(root);
@@ -2255,6 +3136,45 @@
     eApplyVis();
   }
   S.rebuildElec = eBuild;
+  S.setConduitKindFilter = function (kind) {
+    cOff.kind = kind ? { light: kind !== 'light', socket: kind !== 'socket', power: kind !== 'power' } : {};
+    eBuild();
+    S.showConduits(true);
+  };
+  /* 统一管线分类显隐控制器：7 类管线(hvac/water/medgas/weak/light/socket/power)完全一致、独立可控、一键全开 */
+  S.setPipeVisibility = function (vis) {
+    const v = vis || {};
+    const mepKeys = ['hvac', 'water', 'medgas', 'weak'];
+    // 1. 四专业机电管网与阀门显隐
+    (reg.duct || []).forEach(mesh => {
+      const d = mesh.userData && mesh.userData.data;
+      if (!d) return;
+      const sys = d.system || 'hvac';
+      const on = v[sys] !== false;
+      if (mesh.userData._origMat) mesh.material = mesh.userData._origMat;
+      mesh.visible = on;
+      if (mesh.parent && mesh.parent.userData && mesh.parent.userData.kind === 'duct') {
+        mesh.parent.visible = on;
+      }
+    });
+    (reg.valve || []).forEach(vm => {
+      const vd = vm.userData && vm.userData.data;
+      if (!vd) return;
+      const sys = vd.system || 'hvac';
+      const flOk = S.focus === 0 || vd.floor === S.focus;
+      vm.visible = flOk && (v[sys] !== false);
+    });
+    // 2. 强电三类分路（照明/插座/动力）显隐
+    const anyElec = !!(v.light || v.socket || v.power);
+    cOff.kind = { light: !v.light, socket: !v.socket, power: !v.power };
+    cOff.layer = {};
+    eBuild();
+    S.showConduits(anyElec);
+    // 同步确保非隐藏专业不再被旧 dimMat 压暗
+    if (mepKeys.every(k => v[k] !== false) && S.focusMepSystem) {
+      S.focusMepSystem(null, []);
+    }
+  };
 
   /* 配电箱：真实一点的柜体——箱体、箱门、断路器排、电能表、指示灯、铭牌。
      注意 frame() 的三根轴：x=沿墙、y=竖直、z=墙法向（进深），
@@ -2497,31 +3417,30 @@
      每帧只推纹理 offset —— 条纹表面沿管子走，视觉上就是电在管子里流动。
      方向靠 UV 定（见 flowAxis / boxGeo 的 it.uvp）：u 沿管走向、按 flip 定正负，
      所以同一批 mesh 里每段管各流各的方向，共用一张贴图、一个 offset 就够。 */
-  const FLOW_PERIOD = 0.42;         // 一个条纹周期的长度（米）
-  const FLOW_SPEED = 0.75;          // 条纹沿线速度（m/s）
+  const FLOW_PERIOD = 0.72;         // 统一高级流光脉冲周期（米，与水/暖/气/弱电完全一致）
+  const FLOW_SPEED = 1.15;          // 统一流光推进速度（m/s）
   let flowTex = null, flowCircs = {}, flowCount = 0, flowPrev = 0;
 
   function flowTexture() {
     if (flowTex) return flowTex;
-    const W = 256, H = 8, cv = document.createElement('canvas');
+    const W = 512, H = 16, cv = document.createElement('canvas');
     cv.width = W; cv.height = H;
     const g = cv.getContext('2d');
-    g.fillStyle = '#000';
+    g.fillStyle = '#060606';
     g.fillRect(0, 0, W, H);
-    /* 一束"彗星"式条纹：暗底（留一点底光，管子不至于黑掉）→ 亮头 → 长尾。
-       黑底是关键：emissiveMap 是乘上去的，黑就是"这儿没电光"，管子保持本色。 */
+    /* 统一高级流光彗星带：柔和余辉尾迹 → 丝滑渐亮等离子体 → 高亮白热光头，与全专业管线视觉语言一致 */
     const lg = g.createLinearGradient(0, 0, W, 0);
-    lg.addColorStop(0.00, '#0a0a0a');
-    lg.addColorStop(0.10, '#3a3a3a');
-    lg.addColorStop(0.26, '#ffffff');
-    lg.addColorStop(0.34, '#c8c8c8');
-    lg.addColorStop(0.52, '#2e2e2e');
-    lg.addColorStop(0.72, '#101010');
-    lg.addColorStop(1.00, '#0a0a0a');
+    lg.addColorStop(0.00, '#080808');
+    lg.addColorStop(0.18, '#161616');
+    lg.addColorStop(0.45, '#555555');
+    lg.addColorStop(0.68, '#d8d8d8');
+    lg.addColorStop(0.78, '#ffffff');
+    lg.addColorStop(0.84, '#b8b8b8');
+    lg.addColorStop(0.92, '#1f1f1f');
+    lg.addColorStop(1.00, '#080808');
     g.fillStyle = lg;
     g.fillRect(0, 0, W, H);
     const t = new THREE.CanvasTexture(cv);
-    /* u 的单位是米（见 boxGeo），所以 repeat = 1/周期 就把条纹铺成"每 0.42 m 一道" */
     t.wrapS = THREE.RepeatWrapping;
     t.wrapT = THREE.ClampToEdgeWrapping;
     t.repeat.set(1 / FLOW_PERIOD, 1);
@@ -2531,18 +3450,20 @@
     return t;
   }
 
-  /* 给一条分路的 mesh 开/关流动条纹。只动材质，不重建几何。 */
+  /* 给受影响分路的 mesh 开/关统一流光特效。只动材质，不重建几何。 */
   function setMeshFlow(mesh, on) {
     const m = mesh && mesh.material;
     if (!m) return false;
     const has = !!m.emissiveMap;
-    if (on && !has) {
-      m.emissiveMap = flowTexture();
-      m.needsUpdate = true;
+    if (on) {
+      if (m._baseEmissiveIntensity == null) m._baseEmissiveIntensity = m.emissiveIntensity || 0.35;
+      m.emissiveIntensity = Math.max(m._baseEmissiveIntensity, 1.35);
+      if (!has) { m.emissiveMap = flowTexture(); m.needsUpdate = true; }
       return true;
     }
     if (!on && has) {
       m.emissiveMap = null;
+      if (m._baseEmissiveIntensity != null) m.emissiveIntensity = m._baseEmissiveIntensity;
       m.needsUpdate = true;
     }
     return false;
@@ -2614,7 +3535,7 @@
     /* 配电箱不跟电气层开关走 —— 它是真装在墙上的设备，关掉"看管线"也得留着。
        这里只按当前楼层重算显隐。 */
     syncPanels();
-    if (!eOn) { S.clearIsolate(); S.showCircuit(null); S.fluxOff(); }
+    if (!eOn) { S.clearIsolate(); S.showCircuit(null); S.fluxOff(); if (S.xray) S.setXray(false); }
     if (eOn && !S.xray) S.setXray(true);
   };
 
@@ -2652,6 +3573,15 @@
       mesh.userData = { kind: 'conduit', circ: cid, floor: circ.floor };
       mesh.renderOrder = 3;
       g.add(mesh);
+      // 同步带出该回路的末端连接支管与灯具/开关/插座终端，确保隔离回路时流光完整到达每个房间末端
+      const origTerm = eByCirc[cid] && eByCirc[cid].term;
+      if (origTerm && origTerm.geometry) {
+        const tm = new THREE.Mesh(origTerm.geometry, origTerm.material.clone());
+        tm.material.userData = Object.assign({}, origTerm.material.userData, { ownMat: true });
+        tm.userData = { kind: 'conduit', circ: cid, floor: circ.floor, isTerminal: true };
+        tm.renderOrder = 4;
+        g.add(tm);
+      }
     });
     if (!g.children.length) { if (eRoot && eOn) eRoot.visible = true; return; }
     /* 自检用：这一批是按什么口径画的（grow / 有没有接头 / 共几个方头）。
@@ -2730,10 +3660,12 @@
         it.mat.color.setHex(EC().off);
         it.mat.emissive.setHex(0x000000);
         it.mesh.userData.off = true;
+        if (it.term && it.term.material) { it.term.material.emissiveIntensity = 0; it.term.material.needsUpdate = true; }
       } else {
         it.mat.color.setHex(circColor(circ));
         it.mat.emissive.setHex(circColor(circ)).multiplyScalar(.45);
         it.mesh.userData.off = false;
+        if (it.term && it.term.material) { it.term.material.emissiveIntensity = circ.kind === 'light' ? 0.72 : 0.35; it.term.material.needsUpdate = true; }
       }
       it.mat.needsUpdate = true;
     });
@@ -2754,6 +3686,7 @@
     });
     if (!it.length) return;
     const g = new THREE.Group();
+    g.userData.floor = (list[0] && list[0].floor) || S.focus || 0;
     const geo = boxGeo(it);
     const m = new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: .55, depthTest: false, depthWrite: false });
     m.userData.ownMat = true;

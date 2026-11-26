@@ -800,10 +800,12 @@
   ];
   D.mergeLibrary = function (M) {
     if (!M || !M.equipmentLibrary) return;
+    // 若模型本身已内置完整的医院设备库（>= 12 项），则不再重复注入旧版条目
+    if (M.equipmentLibrary.length >= 12) return;
     const have = {};
-    M.equipmentLibrary.forEach(e => { have[e.id] = 1; });
+    M.equipmentLibrary.forEach(e => { have[e.id] = 1; have[e.name] = 1; });
     D.HOSPITAL.forEach(e => {
-      if (have[e.id]) return;
+      if (have[e.id] || have[e.name]) return;
       M.equipmentLibrary.push(JSON.parse(JSON.stringify(e)));
     });
   };
@@ -860,6 +862,14 @@
      入口：返回 { group, parts, main }
      ======================================================================= */
   D.equipMesh = function (eq) {
+    if (window.BIM && window.BIM.equip3d && window.BIM.equip3d.build) {
+      const grp = window.BIM.equip3d.build(eq);
+      if (grp) {
+        const parts = [];
+        grp.traverse(o => { if (o.isMesh) parts.push(o); });
+        return { group: grp, parts: parts, main: parts[0] || grp };
+      }
+    }
     if (!eq || !(eq.w > 0) || !(eq.h > 0)) return null;
     const lib = eq.lib || (BUILD[eq.id] ? eq.id : null) || NAME2LIB[eq.name] || null;
     const M = matsFor(eq.color, lib);

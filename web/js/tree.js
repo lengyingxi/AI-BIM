@@ -26,7 +26,10 @@
     beam: '<path d="M3 8h18v4H3z"/><path d="M6 12v8M18 12v8"/>',
     duct: '<path d="M3 8h11a4 4 0 0 1 4 4v7"/><path d="M3 14h6"/><path d="M18 5.5v5"/>',
     valve: '<circle cx="12" cy="12" r="4.2"/><path d="M12 3.5v4.3M12 16.2v4.3M3.5 12h4.3M16.2 12h4.3"/>',
-    equip: '<rect x="3" y="7" width="18" height="11" rx="1.5"/><path d="M7 7V5h6v2"/><path d="M7 12h4M7 15h6"/>'
+    equip: '<rect x="3" y="7" width="18" height="11" rx="1.5"/><path d="M7 7V5h6v2"/><path d="M7 12h4M7 15h6"/>',
+    furn: '<path d="M5 11V7a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v4"/><rect x="3" y="11" width="18" height="6" rx="1"/><path d="M5 17v3M19 17v3"/>',
+    elec: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
+    roof: '<path d="M2 12 12 4l10 8"/><path d="M5 10v9h14v-9"/>'
   };
   const svg = k => '<svg viewBox="0 0 24 24">' + (I[k] || I.equip) + '</svg>';
 
@@ -116,10 +119,50 @@
 
           const eqs = eqL.filter(e => e.room === r.id);
           if (eqs.length) kids.push({
-            key: 'g:' + r.id + ':eq', type: 'group', label: '设备', cnt: eqs.length, icon: 'equip',
+            key: 'g:' + r.id + ':eq', type: 'group', label: '已放设备', cnt: eqs.length, icon: 'equip',
             kids: eqs.map(e => leaf('equip:' + e.id, 'equip', e, e.name,
               (e.weight / 1000).toFixed(2) + ' t · ' + e.id, 'equip'))
           });
+
+          const furnList = (window.BIM.detail && window.BIM.detail.furnRects && window.BIM.detail.furnRects[r.id]) || [];
+          if (furnList.length) {
+            const grouped = {};
+            furnList.forEach((it, idx) => {
+              const nm = it.label || '室内设施';
+              if (!grouped[nm]) grouped[nm] = [];
+              grouped[nm].push(Object.assign({ floor: L, room: r.id, idx: idx }, it));
+            });
+            const fKids = Object.keys(grouped).map(nm => {
+              const arr = grouped[nm];
+              const first = arr[0];
+              return leaf('furn:' + r.id + ':' + nm, 'furn', {
+                id: 'FURN-' + r.id + '-' + nm, name: nm, count: arr.length,
+                floor: L, room: r.id, x: first.x, y: first.y, items: arr
+              }, nm + (arr.length > 1 ? (' ×' + arr.length) : ''),
+                arr.length > 1 ? ('共 ' + arr.length + ' 件') : ((first.w || 0).toFixed(1) + '×' + (first.d || 0).toFixed(1) + ' m'), 'furn');
+            });
+            kids.push({
+              key: 'g:' + r.id + ':furn', type: 'group', label: '室内设施与固定设备', cnt: furnList.length, icon: 'furn',
+              kids: fKids
+            });
+          }
+
+          const termList = (window.BIM.scene && window.BIM.scene.roomTerminals && window.BIM.scene.roomTerminals[r.id]) || [];
+          if (termList.length) {
+            const tGrp = {};
+            termList.forEach(t => { (tGrp[t.label] = tGrp[t.label] || []).push(t); });
+            const tKids = Object.keys(tGrp).map(nm => {
+              const arr = tGrp[nm], f0 = arr[0];
+              return leaf('term:' + r.id + ':' + nm, 'furn', {
+                id: 'TERM-' + r.id + '-' + nm, name: nm, count: arr.length,
+                floor: L, room: r.id, x: f0.x, y: f0.y, items: arr
+              }, nm + (arr.length > 1 ? (' ×' + arr.length) : ''), f0.circ || '电气末端', 'elec');
+            });
+            kids.push({
+              key: 'g:' + r.id + ':term', type: 'group', label: '电气末端（灯具/开关/插座）', cnt: termList.length, icon: 'elec',
+              kids: tKids
+            });
+          }
 
           return {
             key: 'room:' + r.id, type: 'room', kind: 'room', data: r,
@@ -144,25 +187,58 @@
 
       const ducts = (M.ducts || []).filter(d => d.floor === L);
       const valves = (M.valves || []).filter(v => v.floor === L);
-      const mep = [];
-      if (ducts.length) mep.push({
-        key: 'g:f' + L + ':duct', type: 'group', label: '风管', cnt: ducts.length, icon: 'duct',
-        kids: ducts.map(d => {
-          const rs = ductRooms(d.id).map(id => (M.rooms.find(r => r.id === id) || {}).num).filter(Boolean);
-          return leaf('duct:' + d.id, 'duct', d, d.id,
-            (d.w * 1000).toFixed(0) + '×' + (d.h * 1000).toFixed(0) + ' mm' + (rs.length ? ' · ' + rs.join('/') : ''), 'duct');
-        })
+      const sysMeta = [
+        { key: 'hvac', label: '暖通空调', dLabel: '风管', vLabel: '风阀' },
+        { key: 'water', label: '医用给排水', dLabel: '水管', vLabel: '水阀' },
+        { key: 'medgas', label: '医用气体', dLabel: '医气管', vLabel: '气阀' },
+        { key: 'weak', label: '弱电智能化', dLabel: '弱电桥架', vLabel: '' }
+      ];
+      const mepGroups = [];
+      sysMeta.forEach(sm => {
+        const sd = ducts.filter(d => (d.system || 'hvac') === sm.key);
+        const sv = valves.filter(v => (v.system || 'hvac') === sm.key);
+        if (!sd.length && !sv.length) return;
+        const sub = [];
+        if (sd.length) sub.push({
+          key: 'g:f' + L + ':' + sm.key + ':d', type: 'group', label: sm.dLabel, cnt: sd.length, icon: 'duct',
+          kids: sd.map(d => {
+            const rs = ductRooms(d.id).map(id => (M.rooms.find(r => r.id === id) || {}).num).filter(Boolean);
+            return leaf('duct:' + d.id, 'duct', d, d.id,
+              (d.w * 1000).toFixed(0) + '×' + (d.h * 1000).toFixed(0) + ' mm' + (rs.length ? ' · ' + rs.join('/') : ''), 'duct');
+          })
+        });
+        if (sv.length) sub.push({
+          key: 'g:f' + L + ':' + sm.key + ':v', type: 'group', label: sm.vLabel, cnt: sv.length, icon: 'valve',
+          kids: sv.map(v => leaf('valve:' + v.id, 'valve', v, v.name,
+            (v.open ? '开启' : '关闭') + ' · ' + ((M.rooms.find(r => r.id === v.room) || {}).num || v.room || ''), 'valve'))
+        });
+        mepGroups.push({
+          key: 'g:f' + L + ':mep:' + sm.key, type: 'group', label: sm.label,
+          cnt: sd.length + sv.length, icon: 'duct', kids: sub
+        });
       });
-      if (valves.length) mep.push({
-        key: 'g:f' + L + ':valve', type: 'group', label: '风阀', cnt: valves.length, icon: 'valve',
-        kids: valves.map(v => leaf('valve:' + v.id, 'valve', v, v.name,
-          (v.open ? '开启' : '关闭') + ' · ' + ((M.rooms.find(r => r.id === v.room) || {}).num || v.room || ''), 'valve'))
-      });
+
+      const elecKids = [];
+      const EL = window.BIM.elec;
+      if (EL && EL.list) {
+        const panel = EL.panelOf ? EL.panelOf(L) : null;
+        if (panel) {
+          elecKids.push(leaf('panel:' + panel.id, 'panel', panel, panel.name || ('配电箱 ' + panel.id),
+            (panel.room || '') + ' · ' + (panel.mainOn !== false ? '总闸合闸' : '总闸分闸'), 'elec'));
+        }
+        const cirs = EL.list(L) || [];
+        cirs.forEach(c => {
+          const rlist = c.room_nums || c.rooms || [];
+          elecKids.push(leaf('circuit:' + c.id, 'circuit', c, (c.no ? ('第' + c.no + '回路 ') : '') + (c.kind_cn || c.name || c.id),
+            (c.on ? '合闸' : '分闸') + ' · ' + rlist.length + ' 间', 'elec'));
+        });
+      }
 
       const kids = [];
       if (rooms.length) kids.push({ key: 'g:f' + L + ':room', type: 'group', label: '房间', cnt: rooms.length, icon: 'room', kids: rooms });
       if (struct.length) kids.push({ key: 'g:f' + L + ':struct', type: 'group', label: '结构构件', cnt: cols.length + beams.length, icon: 'column', kids: struct });
-      if (mep.length) kids.push({ key: 'g:f' + L + ':mep', type: 'group', label: '通风空调', cnt: ducts.length + valves.length, icon: 'duct', kids: mep });
+      if (mepGroups.length) kids.push({ key: 'g:f' + L + ':mep', type: 'group', label: '机电管网 (水/暖/气/弱电)', cnt: ducts.length + valves.length, icon: 'duct', kids: mepGroups });
+      if (elecKids.length) kids.push({ key: 'g:f' + L + ':elec', type: 'group', label: '强电配电系统', cnt: elecKids.length, icon: 'elec', kids: elecKids });
 
       return {
         key: 'f' + L, type: 'floor', kind: 'floor', data: fl,
@@ -171,12 +247,29 @@
       };
     });
 
+    const furnTotal = Object.values((window.BIM.detail && window.BIM.detail.furnRects) || {})
+      .reduce((n, arr) => n + (arr ? arr.length : 0), 0);
+    const elecTotal = (window.BIM.elec && window.BIM.elec.list)
+      ? M.floors.reduce((n, fl) => n + (window.BIM.elec.list(fl.level) || []).length + 1, 0) : 0;
+    const topFl = M.floors.reduce((a, b) => (b.level > a.level ? b : a), M.floors[0] || { level: 5, elev: 16.2, height: 3.9 });
+    const roofZ = (topFl.elev || 16.2) + (topFl.height || 3.9);
+    const roofGroup = {
+      key: 'g:roof', type: 'group', label: '屋面与室外机组系统', cnt: 4, icon: 'roof',
+      kids: [
+        leaf('roof:slab', 'roof', { id: 'ROOF-SLAB', name: 'L形屋面结构板与保温层', floor: 0, x: 22.9, y: 16.4, z: roofZ }, 'L形屋面结构板', '+' + roofZ.toFixed(2) + ' m · 建筑轮廓吻合', 'roof'),
+        leaf('roof:parapet', 'roof', { id: 'ROOF-PARAPET', name: '屋面女儿墙与金属压顶', floor: 0, x: 22.9, y: 16.4, z: roofZ + 1.1 }, '女儿墙与压顶', '高 1.10 m · 6向周界闭合', 'roof'),
+        leaf('roof:chiller', 'roof', { id: 'ROOF-CHILLER', name: '屋面冷却塔与风冷主机群', floor: 0, x: 20, y: 12, z: roofZ + 1.5 }, '屋面冷却塔群', '医院中央空调室外机', 'equip'),
+        leaf('roof:pv', 'roof', { id: 'ROOF-PV', name: '分布式屋面光伏方阵', floor: 0, x: 12, y: 15, z: roofZ + 0.6 }, '屋面光伏阵列', '绿色医院节能系统', 'elec')
+      ]
+    };
+    const rootKids = [roofGroup].concat(floors);
+
     const total = ['walls', 'doors', 'windows', 'columns', 'beams', 'ducts', 'valves']
-      .reduce((n, k) => n + ((M[k] || []).length), 0) + placed().length;
+      .reduce((n, k) => n + ((M[k] || []).length), 0) + placed().length + furnTotal + elecTotal + 4;
 
     return reg({
       key: 'root', type: 'root', label: (M.meta && M.meta.name) || '模型', icon: 'model',
-      sub: M.floors.length + ' 层 · ' + total + ' 个构件', kids: floors,
+      sub: M.floors.length + ' 层 · ' + total + ' 个构件', kids: rootKids,
       cnt: total
     });
   }
@@ -221,7 +314,11 @@
     slab: '楼板 板 底板', wall: '墙 墙体 隔墙 外墙', door: '门 门洞 门扇',
     window: '窗 窗户 外窗', duct: '风管 管道 管', valve: '阀 阀门 风阀',
     column: '柱 框架柱 柱子', beam: '梁 框架梁', equip: '设备 机组 设施',
-    room: '房间 空间 室'
+    room: '房间 空间 室',
+    furn: '椅子 工位 病床 手术床 沙发 柜子 绿植 消火栓 家具 室内设施',
+    panel: '配电箱 强电箱 强电',
+    circuit: '回路 强电 断路器 照明 插座 空调',
+    roof: '屋面 屋顶 女儿墙 冷却塔 光伏'
   };
 
   /* 搜索：拍平成一张结果表，带楼层/房间的面包屑 */
@@ -308,6 +405,34 @@
       render();
       return;
     }
+    if (n.kind === 'furn') {
+      const r = model().rooms.find(x => x.id === n.data.room);
+      S3.isolateRoom(null, false);
+      if (r) { S3.focusRoom(r); S3.highlightRoom(r, 0x10a394); }
+      if (n.data.floor && n.data.x != null) S3.focusAt(n.data.floor, n.data.x, n.data.y);
+      render();
+      return;
+    }
+    if (n.kind === 'circuit' || n.kind === 'panel') {
+      const L = n.data.floor || (n.data.id && parseInt(n.data.id.replace(/\D/g, ''), 10)) || 1;
+      S3.isolateRoom(null, false);
+      S3.setFocus(L);
+      if (n.kind === 'circuit' && n.data.rooms && S3.highlightRooms) {
+        const rs = n.data.rooms.map(id => model().rooms.find(x => x.id === id)).filter(Boolean);
+        S3.highlightRooms(rs, n.data.on ? 0x10a394 : 0xdd534f);
+      } else if (n.data.x != null) {
+        S3.focusAt(L, n.data.x, n.data.y);
+      }
+      render();
+      return;
+    }
+    if (n.kind === 'roof') {
+      S3.isolateRoom(null, false);
+      S3.clearHighlight();
+      S3.setFocus(0);
+      render();
+      return;
+    }
     // 构件：高亮 + 推相机 + 属性
     const ok = S3.focusThing(n.kind, n.data, { color: 0x10a394 });
     if (!ok) {
@@ -334,7 +459,7 @@
     if (!p) return;
     p.hidden = on === false ? true : false;
     if (!p.hidden) {
-      if (!st.root) T.build();
+      T.rebuild();
       render();
       const b = document.querySelector('#toolbar button[data-k="tree"]');
       if (b) b.classList.add('on');

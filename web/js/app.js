@@ -9,9 +9,98 @@
   const $ = id => document.getElementById(id);
   const chat = $('chat');
 
+  
+  /* ---------------- 普通版 / 专业版 模式管理（默认普通版） ---------------- */
+  let VIEW_MODE = 'simple';
+  try { const sv = localStorage.getItem('aibim_view_mode'); if (sv === 'pro' || sv === 'simple') VIEW_MODE = sv; } catch (e) {}
+  function isPro() { return VIEW_MODE === 'pro'; }
+  function setViewMode(m, silent) {
+    VIEW_MODE = (m === 'pro') ? 'pro' : 'simple';
+    try { localStorage.setItem('aibim_view_mode', VIEW_MODE); } catch (e) {}
+    const seg = $('modeSeg');
+    if (seg) seg.querySelectorAll('button[data-vmode]').forEach(b => b.classList.toggle('on', b.dataset.vmode === VIEW_MODE));
+    if (!silent) toast(VIEW_MODE === 'pro' ? '已切换至【专业版】模式（维修工程详参+消防规范细则）' : '已切换至【普通版】模式（简明结论+关键关联）', 2200);
+  }
+
+  /* 消防规范拦截指引 HTML 生成器（普通版简明条文，专业版完整条文+整改指引） */
+  function fireGuideHtml(blocks) {
+    const fbs = (blocks || []).filter(b => b && b.k === 'fire');
+    if (!fbs.length) return '';
+    if (!isPro()) {
+      const f0 = fbs[0];
+      return '<div class="fire-guide"><b>消防规范指引：</b>依据 ' + f0.code + '，' + (f0.guide || f0.t) + '</div>';
+    }
+    return '<div class="fire-guide"><b>【专业版 · 中国消防与医院建筑规范审查指引】</b>' +
+      fbs.map(f => '<br><s>·</s> <b>依据：</b>' + f.code + '<br>&nbsp;&nbsp;<b>禁止原因：</b>' + f.t +
+        (f.guide ? '<br>&nbsp;&nbsp;<b>合规整改方案：</b>' + f.guide : '')).join('') + '</div>';
+  }
+
+  /* 扫描全楼 5 层可放置当前设备的房间（安全系数 K >= 1.3 且门洞/空间可行） */
+  function roomsFittingAll(dev, excludeRoomId) {
+    const out = [];
+    (M.rooms || []).filter(r => r.zone !== 'corr' && r.zone !== 'core' && r.id !== excludeRoomId).forEach(r => {
+      const spot = bestSpotFor(r, Object.assign({}, dev, { rot: null }), 'corridor', null)
+        || bestSpotFor(r, Object.assign({}, dev, { rot: null }), 'inner', null);
+      if (!spot) return;
+      const chk = C.check({ room: r, equip: dev, cx: spot.x, cy: spot.y, others: othersIn(r).filter(e => e !== dev) });
+      if (chk.verdict === 'bad' || chk.K < 1.3) return;
+      const pd = C.passDoor ? C.passDoor({ room: r, equip: dev }) : { ok: true };
+      out.push({ room: r, spot: spot, chk: chk, doorOk: !!(pd && pd.ok), doorNote: pd && !pd.ok ? '需拓门' : '门洞可进' });
+    });
+    out.sort((a, b) => (b.doorOk - a.doorOk) || (b.chk.K - a.chk.K));
+    return out;
+  }
+
+  function showFeasibleRooms(dev, curRoom) {
+    if (!dev) { ai('当前没有选中的设备，请先指定要放置的设备名称。'); return; }
+    const list = roomsFittingAll(dev, curRoom && curRoom.id);
+    if (!list.length) {
+      ai('全楼 5 层现有房间均无法直接满足「' + dev.name + '」（' + (dev.weight / 1000).toFixed(2) + 't）的安全承载要求，建议更换更轻型号或做结构加固后复核。');
+      return;
+    }
+    const top = list.slice(0, 6);
+    // 聚焦到最优房间所在楼层并高亮可放房间
+    const bestFloor = top[0].room.floor;
+    const sameFl = top.filter(x => x.room.floor === bestFloor).map(x => x.room);
+    S.setFocus(bestFloor, false);
+    S.highlightRooms(sameFl, 0x10a394);
+    if (!isPro()) {
+      const brief = top.slice(0, 4).map(x => x.room.num).join('、');
+      ai('共 ' + list.length + ' 间可放，推荐：' + brief + ' 室（地板已高亮）。');
+    } else {
+      const rows = top.map(x => {
+        const sl = x.room.slab || {};
+        return '<s>·</s> <b>' + x.room.num + ' ' + (x.room.use || '') + '</b>（' + x.room.floor + 'F）｜安全系数 <b>K=' + C.fmt(x.chk.K) +
+          '</b>｜板厚 ' + Math.round((sl.thk || 0.18) * 1000) + 'mm ' + (sl.grade || 'C30') +
+          '｜活荷载 ' + (x.room.live || 2.0) + ' kN/m²｜' + x.doorNote;
+      }).join('<br>');
+      ai('全楼 5 层综合承载力与净空校核完成，共找到 ' + list.length + ' 间满足 K≥1.30 的房间（按门洞通行性与承载余量排序）：',
+        '<div class="res ok"><div class="res-top"><span class="k">' + list.length + ' 间合规</span><span class="tag">专业版校核</span></div>' +
+        '<div class="res-adv">' + rows + '</div></div>');
+    }
+    chips(top.slice(0, 4).map(x => ({
+      label: '改放到 ' + x.room.num + ' ' + (x.room.use || '').slice(0, 5),
+      fn: () => send('把刚才那台' + dev.name + '搬到' + x.room.num + '室正中间')
+    })));
+  }
+
+  /* 确定性直达落位/搬迁：点击「改放到 XXX 室」按钮时直接本地执行，绝不经大模型误删设备 */
+  async function moveOrPlaceToRoom(dev, roomNum) {
+    if (!dev || !roomNum || busy) return;
+    const rm = (M.rooms || []).find(r => r.num === String(roomNum) || r.id === String(roomNum));
+    if (!rm) { ai('楼里没有 ' + roomNum + ' 室。'); return; }
+    me('改放到 ' + rm.num + ' 室正中间（' + dev.name + '）');
+    const existing = (ST.placed || []).find(e => e === dev || (e.name === dev.name && e === ST.sel));
+    if (existing) {
+      await stepMove({ act: 'move', target: existing.name, room: rm.num, roomRef: rm, pref: 'center' });
+    } else {
+      await stepPlace({ act: 'place', device: dev.name, dev: dev, room: rm.num, roomRef: rm, pref: 'center', count: 1 }, true);
+    }
+  }
+
   const ST = {
     mode: 'idle', pending: null, device: null, placed: [],
-    last: null, sound: false, ducts: true, xray: false, focus: 0, equipId: 1, quiet: false, sel: null,
+    last: null, sound: true, ducts: true, xray: false, focus: 0, equipId: 1, quiet: false, sel: null,
     flowOn: false,       // 流向是否正在展示（只在看阀门影响时亮）
     doorAsked: {},       // 哪几间房已经问过「要不要拓门」，别一台一台重复问
     lastUndone: null     // 刚撤掉的那扇门（墙上位置 + 尺寸），"再点回来"时按它开回去
@@ -122,16 +211,37 @@
   let toolSteps = [];      // 这一轮模型实际调了哪几个工具（诊断/回归用）
   /* ST.mute：执行工具链时先把要说的话攒起来，最后一句话统一说，避免一句指令冒两三条回复 */
   function ai(text, html, speak) {
-    lastSay = text.replace(/<[^>]+>/g, '');
+    const sp = (window.BIM.agent && window.BIM.agent.splitVoice)
+      ? window.BIM.agent.splitVoice(text)
+      : { display: String(text || ''), voice: '' };
+    const showTxt = sp.display;
+    const voiceTxt = (typeof speak === 'string' && speak.trim()) ? speak.trim() : sp.voice;
+    lastSay = showTxt.replace(/<[^>]+>/g, '');
     lastHtml = html || '';
     if (ST.mute) { if (lastSay) sayBuf.push(lastSay); return null; }
     const d = document.createElement('div');
     d.className = 'msg ai';
-    d.innerHTML = '<div class="av">AI</div><div class="body"><p>' + text + '</p>' + (html || '') + '</div>';
+    d.innerHTML = '<div class="av">AI</div><div class="body"><p>' + showTxt + '</p>' + (html || '') + '</div>';
     chat.appendChild(d);
     scrollBottom();
     paintCtx();
-    if (ST.sound && speak !== false && !ST.quiet) TTS.say(lastSay);
+    if (ST.sound && speak !== false && !ST.quiet) {
+      if (voiceTxt) {
+        TTS.say(voiceTxt, { rawVoice: true });
+      } else if (window.BIM.agent && window.BIM.agent.voiceSummary && window.BIM.agent.cfg && window.BIM.agent.cfg.on && lastSay.length > 18) {
+        const snapSay = lastSay;
+        const mySeq = ++TTS._llmSeq;
+        window.BIM.agent.voiceSummary(snapSay).then(vs => {
+          if (mySeq !== TTS._llmSeq || !ST.sound) return;
+          if (vs) TTS.say(vs, { rawVoice: true });
+          else TTS.say(snapSay);
+        }).catch(() => {
+          if (mySeq === TTS._llmSeq && ST.sound) TTS.say(snapSay);
+        });
+      } else {
+        TTS.say(lastSay);
+      }
+    }
     return d;
   }
   function me(text) {
@@ -153,7 +263,17 @@
   let chipQ = [];       // 执行期间攒下的选择卡，等最终回复出来再一起弹
   function chips(list) {
     if (!list || !list.length) return;
-    if (ST.mute) { chipQ.push(list); return; }   // 执行中先排着，别插在半截话里
+    // 去重同名按钮，且多步工具执行期间只保留最后一步的有效选项，绝不把中途失败的「保持原尺寸」堆成三行
+    const dedup = [];
+    const seenLbl = Object.create(null);
+    list.forEach(it => {
+      if (!it || !it.label || seenLbl[it.label]) return;
+      seenLbl[it.label] = 1;
+      dedup.push(it);
+    });
+    if (!dedup.length) return;
+    if (ST.mute || loopQuiet) { chipQ = [dedup]; return; }
+    list = dedup;
     const w = document.createElement('div');
     w.className = 'chips';
     list.forEach(c => {
@@ -178,45 +298,132 @@
     t._t = setTimeout(() => t.classList.remove('show'), ms || 2200);
   }
 
-  /* ---------------- 语音 ---------------- */
+  /* ---------------- 语音回复（简洁总结 + 真人语感） ---------------- */
   const TTS = {
-    // 默认不播报：播报期间要把麦克风闭住（不然会把 AI 自己的声音当成用户说话），
-    // 一段长回复念十几秒，用户就得干等十几秒才能说下一句。默认关掉，需要时点顶栏那个喇叭。
-    on: false, voice: null,
+    on: true, voice: null, _audio: null, _seq: 0, _serverTts: false, _llmSeq: 0,
     init() {
       if (!window.speechSynthesis) return;
+      const score = v => {
+        const n = (v.name || ''), l = (v.lang || '');
+        if (!/zh/i.test(l)) return -1;
+        let s = /zh[-_]CN/i.test(l) ? 50 : 20;
+        // 优先选用微软/苹果/谷歌的高拟真神经网络人声
+        if (/Natural|Neural|Online/i.test(n)) s += 80;
+        if (/Xiaoxiao|Xiaoyi|Yunxi|Yunjian|Yunyang/i.test(n)) s += 60;
+        if (/Tingting|Ting-Ting|Mei-Jia|Google 普通话/i.test(n)) s += 35;
+        if (/Huihui|Yaoyao|Kangkang/i.test(n)) s += 10;
+        return s;
+      };
       const pick = () => {
-        const vs = speechSynthesis.getVoices();
-        this.voice = vs.find(v => /zh[-_]CN/i.test(v.lang) && /Xiaoxiao|Huihui|Yaoyao|Tingting|female/i.test(v.name))
-          || vs.find(v => /zh/i.test(v.lang)) || null;
+        const vs = (speechSynthesis.getVoices() || []).slice().sort((a, b) => score(b) - score(a));
+        this.voice = (vs[0] && score(vs[0]) > 0) ? vs[0] : null;
       };
       pick();
       speechSynthesis.onvoiceschanged = pick;
     },
-    say(text) {
-      if (!this.on || !window.speechSynthesis) return;
-      try {
-        speechSynthesis.cancel();
-        // 播报时先收麦，免得把 AI 自己的声音再收进去
-        const wasLive = listening;
-        if (wasLive) { hush = true; try { rec && rec.stop(); } catch (e) { } }
-        // 播报期间的闭麦时长要卡死上限：原来按字数算能到 12 秒，
-        // 一句话说完麦克风半天不回魂，用户会以为语音坏了。
-        ttsUntil = Date.now() + Math.min(6000, 1400 + text.length * 130);
-        const u = new SpeechSynthesisUtterance(N.speakable(text).slice(0, 120));
-        u.lang = 'zh-CN'; u.rate = 1.06; u.pitch = 1.02;
-        if (this.voice) u.voice = this.voice;
-        const back = () => {
-          hush = false;
-          hushUntil = Date.now() + 250;      // 播报有回声尾，稍等一下再收
-          if (wasLive && listening && rec) { try { rec.start(); } catch (e) { } }
-        };
-        u.onend = back; u.onerror = back;
-        speechSynthesis.speak(u);
-        if (wasLive) setTimeout(back, Math.min(5000, 1800 + text.length * 140));
-      } catch (e) { }
+    // 将长回复提炼为 1~2 句口语化总结（去掉编号/规范条文/冗长房间清单）
+    summarize(raw) {
+      const DIG = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+      const toRoomDigits = num => String(num).replace(/\d/g, d => DIG[+d]);
+      let s = String(raw || '').replace(/<[^>]+>/g, ' ');
+      s = s.replace(/[（(][^）)]*(?:GB|JGJ|IFC|M\d{3,4}|DU-|WP-|MG-|WK-|AL-)[^）)]*[）)]/gi, '');
+      s = s.replace(/[「」【】\[\]]/g, '');
+      s = s.replace(/\b(?:DU|WP|MG|WK|AL|FD|PO|PU)-[A-Z0-9-]+\b/gi, '');
+      // 超过 5 个房号才折叠，4 个以内全部读出来（保留关键推荐房号）
+      s = s.replace(/((?:\d{3}[A-Z]?[、,，\s]+){5,}\d{3}[A-Z]?)/g, m => {
+        const cnt = m.split(/[、,，\s]+/).filter(Boolean).length;
+        return '共' + cnt + '个房间';
+      });
+      // 把 3 位房号（101~599）逐位转成中文数字（如 105→一零五、421→四二一），彻底杜绝连读成「一亿多」
+      s = s.replace(/(?<![.\d])([1-5]\d{2})([A-Z]?)(?![.\d米吨平千%mMtTkK])/g, (_, n, suf) => toRoomDigits(n) + (suf || ''));
+      s = s.replace(/(\d+)\s*F\b/gi, '$1楼')
+        .replace(/K\s*=\s*([\d.]+)/gi, '安全系数$1')
+        .replace(/m²/g, '平方米').replace(/(\d(?:\.\d+)?)\s*m\b/g, '$1米')
+        .replace(/×/g, '乘').replace(/→/g, '到').replace(/≥/g, '不小于').replace(/≤/g, '不超过')
+        .replace(/[、，,]+/g, '，')
+        .replace(/\s+/g, ' ').trim();
+      if (N && N.speakable) s = N.speakable(s);
+      // 保留完整关键信息（最高 96 字，不截断核心安全系数与推荐房间）
+      const parts = s.split(/[。！？!?\n]+/).map(x => x.trim()).filter(Boolean);
+      if (!parts.length) return '';
+      let out = '';
+      for (let i = 0; i < parts.length; i++) {
+        const cand = out ? (out + '，' + parts[i]) : parts[i];
+        if (cand.length <= 94) out = cand;
+        else if (!out) { out = parts[i].slice(0, 92); break; }
+        else break;
+      }
+      if (!/[。！？]$/.test(out)) out += '。';
+      return out;
     },
-    stop() { if (window.speechSynthesis) speechSynthesis.cancel(); }
+    say(text, opt) {
+      if (!this.on) return;
+      // 若传入的是大模型/专用语音稿（rawVoice=true），仅做轻度房号防连读保护，完整保留真人语感直接播报
+      const summary = (opt && opt.rawVoice)
+        ? String(text || '').replace(/<[^>]+>/g, '').replace(/(?<![.\d])([1-5]\d{2})([A-Z]?)(?![.\d米吨平千%mMtTkK])/g, (_, n, suf) => n.replace(/\d/g, d => '零一二三四五六七八九'[+d]) + (suf || '')).trim()
+        : this.summarize(text);
+      if (!summary) return;
+      this.stop();
+      const seq = ++this._seq;
+      this._lastText = summary;
+      this._speaking = true;
+      bargeStreak = 0;
+      const wasLive = listening;
+      // 本机离线识别保持轻量监听以支持「真说话打断，杂音不打断」；仅清空播报前积压的旧缓冲
+      if (asrMode === 'local') { pcmQ = []; pcmBytes = 0; }
+      else if (wasLive) { hush = true; try { rec && rec.stop(); } catch (e) { } }
+      ttsUntil = Date.now() + Math.min(9000, 1400 + summary.length * 130);
+      const back = () => {
+        if (seq !== this._seq) return;
+        this._speaking = false;
+        bargeStreak = 0;
+        hush = false;
+        hushUntil = Date.now() + 320;
+        if (asrMode !== 'local' && wasLive && listening && rec) { try { rec.start(); } catch (e) { } }
+      };
+      const speakBrowser = () => {
+        if (seq !== this._seq || !window.speechSynthesis) { back(); return; }
+        try {
+          speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(summary);
+          u.lang = 'zh-CN'; u.rate = 1.22; u.pitch = 1.03; u.volume = 1.0;
+          if (this.voice) u.voice = this.voice;
+          u.onend = back; u.onerror = back;
+          speechSynthesis.speak(u);
+          if (wasLive) setTimeout(back, Math.min(8000, 1800 + summary.length * 140));
+        } catch (e) { back(); }
+      };
+      if (!this._serverTts) { speakBrowser(); return; }
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ac ? setTimeout(() => { try { ac.abort(); } catch (e) { } }, 900) : 0;
+      fetch('/tts', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: summary }),
+        signal: ac ? ac.signal : undefined
+      }).then(r => {
+        if (timer) clearTimeout(timer);
+        if (!r.ok) throw new Error('no-tts');
+        return r.blob();
+      }).then(blob => {
+        if (seq !== this._seq) return;
+        const url = URL.createObjectURL(blob);
+        const a = new Audio(url);
+        this._audio = a;
+        const done = () => { URL.revokeObjectURL(url); if (this._audio === a) this._audio = null; back(); };
+        a.onended = done; a.onerror = () => { done(); speakBrowser(); };
+        a.play().catch(() => { done(); speakBrowser(); });
+      }).catch(() => { if (timer) clearTimeout(timer); speakBrowser(); });
+    },
+    isSpeaking() {
+      return !!(this._speaking || (this._audio && !this._audio.paused) || (window.speechSynthesis && window.speechSynthesis.speaking));
+    },
+    stop() {
+      this._seq++; this._llmSeq++;
+      this._speaking = false;
+      bargeStreak = 0;
+      if (this._audio) { try { this._audio.pause(); } catch (e) { } this._audio = null; }
+      if (window.speechSynthesis) speechSynthesis.cancel();
+    }
   };
 
   /* ---------------- 语音识别：授权一次，之后免打扰 ---------------- */
@@ -303,14 +510,33 @@
      播报中 / 刚播完的回声尾 / 正在收尾，都要闭麦，否则会把 AI 自己的声音当成用户说的话。
      播报时长按字数估一个上限，超了就强制解禁——有的浏览器没有中文发音人，
      speak() 之后 speaking 会一直挂着 true，不设上限麦克风就永远醒不过来。 */
+  let bargeStreak = 0;   // 播报期间连续高能量人声帧计数（防单帧拍桌/点击杂音误打断）
+  const NOISE_ONLY_RE = /^[嗯啊呃哦哈呵嘿咦哇呀呢吧嘛的了着过吧么吗、，。？！,.!?\s]{1,3}$/;
+
+  /* 判断识别出的文本是否为有效人声（排除杂音语气词与 AI 自身播报回声） */
+  function isRealHumanSpeech(txt, duringTts) {
+    const clean = String(txt || '').replace(/[、，。？！,.!?\s]+/g, '').trim();
+    if (!clean) return false;
+    if (NOISE_ONLY_RE.test(clean)) return false;
+    // 播报期间要求至少识别出 2 个有效字符（或明确打断词「停」），单字杂音绝不打断
+    if (duringTts && clean.length < 2 && clean !== '停') return false;
+    // 回声过滤：如果识别内容几乎完全是 AI 正在播报的原句片段，判定为扬声器回声，不打断
+    const aiSpoken = String((TTS && TTS._lastText) || '').replace(/[、，。？！,.!?\s]+/g, '');
+    if (duringTts && aiSpoken && clean.length >= 2 && aiSpoken.indexOf(clean) >= 0) return false;
+    return true;
+  }
+
   function audioGag() {
-    if (hush || Date.now() < hushUntil) return true;
-    const ss = window.speechSynthesis;
-    if (ss && ss.speaking) {
-      if (Date.now() < ttsUntil) return true;
-      try { ss.cancel(); } catch (e) { }      // 卡死的播报：掐掉，把麦还回来
-      hushUntil = Date.now() + 300;
-      return true;
+    // AI 尚未回答完成（busy）或刚播完回声尾期间，拒绝杂音灌入
+    if (busy || hush || Date.now() < hushUntil) return true;
+    if (TTS.isSpeaking()) {
+      if (Date.now() >= ttsUntil) {
+        TTS.stop();
+        hushUntil = Date.now() + 300;
+        return true;
+      }
+      // 播报中仅当检测到连续 >=2 帧（>=400ms）持续人声才放行做语义打断，杂音一律屏蔽
+      return bargeStreak < 2;
     }
     return false;
   }
@@ -510,7 +736,18 @@
       j = j || {};
       if (j.text) asrText = j.text;
       const shown = ((asrText || '') + (j.partial || '')).trim();
-      if (!final && shown) { voicePreview(shown); listenState('听到了'); }
+      if (!final && shown) {
+        if (TTS.isSpeaking()) {
+          // 只有识别出真正的有效人声（非杂音、非自身回声）才打断 AI 语音播报
+          if (isRealHumanSpeech(shown, true)) {
+            TTS.stop();
+            voicePreview(shown);
+            listenState('已打断，我在听');
+          }
+        } else if (isRealHumanSpeech(shown, false)) {
+          voicePreview(shown); listenState('听到了');
+        }
+      }
       if (final) {
         const t = String(j.text || asrText || '').trim();
         asrSid = ''; asrText = '';
@@ -537,10 +774,15 @@
     }
   }
 
-  /* 200ms 一拍：看电平（判断有没有人在说）+ 把攒的音频送出去 */
+  /* 200ms 一拍：看电平（支持播报中持续人声打断 + 屏蔽瞬时杂音）+ 把攒的音频送出去 */
   function pump() {
     if (asrMode !== 'local' || !listening) return;
-    if (analyser && meterData && !audioGag() && !busy) {
+    if (busy) {
+      // AI 还在思考/执行工具时，清空杂音缓存，避免回答刚出来就被旧杂音打断
+      pcmQ = []; pcmBytes = 0; bargeStreak = 0;
+      return;
+    }
+    if (analyser && meterData && !hush && Date.now() >= hushUntil) {
       analyser.getByteTimeDomainData(meterData);
       let sum = 0;
       for (let i = 0; i < meterData.length; i++) {
@@ -548,13 +790,25 @@
         sum += v * v;
       }
       const rms = Math.sqrt(sum / meterData.length);
-      if (rms > 0.014) {
-        heardAny = true;
-        clearTimeout(voiceHintTimer);
-        if (listening) listenState('听到了');
-        // 有声音就顺延，停 1.4 秒才结算；但环境噪声一直超标时不能无限续期，
-        // 听到文字超过 4.2 秒没有新内容就按现有的收尾
-        if (!voiceTimer || !textAt || Date.now() - textAt < 4200) armVoice(SILENCE);
+      if (TTS.isSpeaking()) {
+        // 播报中需要明显高于环境杂音的持续人声（rms > 0.048 连续 >= 2 拍即 >= 400ms）才进入语义打断校验
+        if (rms > 0.048) {
+          bargeStreak++;
+          if (bargeStreak >= 2) {
+            heardAny = true;
+            if (!voiceTimer || !textAt || Date.now() - textAt < 4200) armVoice(SILENCE);
+          }
+        } else {
+          bargeStreak = 0;
+        }
+      } else {
+        bargeStreak = 0;
+        if (rms > 0.018) {
+          heardAny = true;
+          clearTimeout(voiceHintTimer);
+          if (listening) listenState('听到了');
+          if (!voiceTimer || !textAt || Date.now() - textAt < 4200) armVoice(SILENCE);
+        }
       }
     }
     if (pcmBytes && !asrClosing) flushPcm(false);
@@ -680,7 +934,11 @@
     clearTimeout(voiceHintTimer);
     let t = String(text || '').trim();
     if (t && window.BIM.nlp && N.asrFix) t = N.asrFix(t);   // 同音字纠回来（往左/风机盘管…）
-    if (!t) { listenState('没听清'); return false; }
+    if (!t || !isRealHumanSpeech(t, TTS.isSpeaking())) {
+      listenState(TTS.isSpeaking() ? '播报中' : '我在听');
+      return false;
+    }
+    if (TTS.isSpeaking()) TTS.stop();
     if (busy) {                       // 上一条还在处理：先把话留在输入框里
       $('txt').value = t;
       toast('上一条还在处理，这话先放输入框里了');
@@ -977,6 +1235,7 @@
       if (!r.ok) return { changed: false };
       j = await r.json();
     } catch (e) { return { changed: false }; }        // 普通静态服务器没有这个接口
+    if (j && typeof j.tts === 'boolean') TTS._serverTts = j.tts;
     if (!j || !j.endpoint || !j.model) return { changed: false };
 
     const self = A.isSelfGw ? A.isSelfGw(A.cfg.endpoint, j.target) : A.isRel(A.cfg.endpoint);
@@ -986,11 +1245,14 @@
     if (same) return { changed: false };
 
     /* 什么情况下可以动用户存的配置：
-       ① 没手填过（是自动接上的）→ 跟着服务端走；
-       ② force（请求刚因为模型不可用失败）且指向自家网关；
-       ③ 指向自家网关、但存的模型名网关里根本没有（newapi_channel_conn 这种占位名），
-          或者地址里把网页上的相对路径 /llm/v1 当成绝对地址拼到域名后面了 —— 这就是填错了，替它改掉。 */
-    const mayFix = !(A.touched && A.touched()) || (self && force) || (self && badModel);
+       ① 指向自家网关（含相对路径 /llm/v1）→ 一律以服务端为准，强制对齐。
+          按现场要求调整：无论页面里手工选过什么模型（比如误选 qwen3.8-max），
+          刷新后都自动回到服务端当前模型（qwen3.8-27b），保证始终用 27b；
+       ② 地址被清空 → 直接恢复成服务端配置；
+       ③ 没手填过（自动接上的）→ 跟着服务端走；
+       ④ 指向别家接口且手填过 → 一律不碰（保护外部网关的配置）。 */
+    const noEp = !A.cfg.endpoint;
+    const mayFix = self || noEp || !(A.touched && A.touched());
     if (!mayFix) return { changed: false };
 
     const was = A.cfg.model, wasEp = A.cfg.endpoint;
@@ -1439,9 +1701,13 @@
   function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
 
   function pickPlace(hit) {
-    if (!hit || hit.kind !== 'slab') { toast('点一下房间里的楼板'); return; }
-    const room = ST.pending.room;
-    if (hit.data.room !== room.id) {
+    if (!hit || hit.kind !== 'slab') { toast('点一下房间里的楼板即可自动摆放'); return; }
+    let room = ST.pending && ST.pending.room;
+    if (!room || ST.pending.anyRoom) {
+      room = M.rooms.find(r => r.id === hit.data.room);
+      if (!room) { toast('未识别到目标房间楼板'); return; }
+      ST.pending.room = room;
+    } else if (hit.data.room !== room.id) {
       const other = M.rooms.find(r => r.id === hit.data.room);
       toast('这里是 ' + (other ? other.num : hit.data.room) + ' 室');
       return;
@@ -1452,7 +1718,7 @@
     const dev = Object.assign({}, dev0, { rot: st.rot });
     const others = othersIn(room);
     const ob = C.obstruct({ room, equip: dev, cx: st.x, cy: st.y, others });
-    // 有碰撞也照放：位置是人指的，系统不再一口回绝，只把冲突摆明白
+    // 有碰撞也照放：位置是人指的，同时把碰撞构件标红提示
     ST.pending.device = dev;
     commitPlace(st.x, st.y, ob);
   }
@@ -1536,6 +1802,9 @@
       }
       cs.push({ label: '换台小一点的设备', fn: openEquip });
     }
+    if (r.verdict === 'bad' || r.K < 1.3) {
+      cs.unshift({ label: '查看哪里能放置', fn: () => showFeasibleRooms(dev, room) });
+    }
     cs.push({ label: '看计算书', fn: () => openCalc() });
     if (!clash) {
       if (r.alt.length) cs.push({ label: r.alt[0].name + '再算一次', fn: () => retryWith(r.alt[0].name) });
@@ -1546,7 +1815,9 @@
     // 放得下 ≠ 搬得进来：门洞不够宽就当场问一句要不要拓宽
     const pd = C.passDoor({ room, equip: eq });
     eq._door = pd;
-    if (!pd.ok) askDoorWiden(room, eq, pd);
+    if (!pd.ok) {
+      askDoorWiden(room, eq, pd);
+    }
     return eq;
   }
 
@@ -1591,24 +1862,29 @@
   }
 
   function card(r) {
+    if (!isPro()) {
+      return '<div class="res ' + r.v.cls + '">' +
+        '<div class="res-top"><span class="k">K=' + C.fmt(r.K) + '</span><span class="kl">上限 ' + (r.Pmax_kg / 1000).toFixed(1) + 't / 设备 ' + (r.equip.weight / 1000).toFixed(1) + 't</span><span class="tag">' + r.v.tag + '</span></div></div>';
+    }
     const n = r.others.length;
     const extra = n
       ? '<div class="res-grid"><div><i>这块板上已有</i><b>' + n + ' 台 / ' + (r.POthers * 1000 / 9.81 / 1000).toFixed(2) + ' t</b></div>' +
       '<div><i>合计压着</i><b>' + (r.PTotal * 1000 / 9.81 / 1000).toFixed(2) + ' t</b></div></div>'
       : '';
-    /* 打通以后必须点名"按哪块板算的"：跨度和边界都变了，
-       用户看到安全系数变小会以为算错了，得让他知道是"中间那道墙没了"。 */
+    const sl = (r.room && r.room.slab) || {};
+    const logic = '<div class="res-adv" style="border-top:1px solid #eef1f5"><s>·</s> <b>校验逻辑</b>：' +
+      (r.room ? (r.room.num + ' 室 · 板厚 ' + Math.round((sl.thk || 0.18) * 1000) + 'mm ' + (sl.grade || 'C30') + ' · 计算跨度 ' + (r.lx || 0).toFixed(2) + '×' + (r.ly || 0).toFixed(2) + 'm · 活荷载 ' + (r.room.live || 2.0) + ' kN/m²') : '') +
+      '，按双向板弯矩叠加校核，K = ' + C.fmt(r.K) + '（规范限值 ≥ 1.30）。</div>';
     const merged = r.merged && r.plate
       ? '<div class="res-adv" style="border-top:1px solid #eef1f5"><s>·</s> 这块板和 ' +
       (r.plate.rooms || []).filter(x => x.id !== r.room.id).map(x => x.num).join('、') +
-      ' 已经打通，中间那道墙不再是支座，按联通后的大板 ' + r.lx.toFixed(2) + '×' + r.ly.toFixed(2) +
-      ' m 校核（不再按单间小板算）</div>' : '';
+      ' 已经打通，中间隔墙不再作为支座，按联通大板 ' + r.lx.toFixed(2) + '×' + r.ly.toFixed(2) + ' m 复核。</div>' : '';
     return '<div class="res ' + r.v.cls + '">' +
       '<div class="res-top"><span class="k">' + C.fmt(r.K) + '</span><span class="kl">安全系数</span><span class="tag">' + r.v.tag + '</span></div>' +
       '<div class="res-grid">' +
       '<div><i>建议上限</i><b>' + (r.Pmax_kg / 1000).toFixed(2) + ' t</b></div>' +
       '<div><i>这台设备</i><b>' + (r.equip.weight / 1000).toFixed(2) + ' t</b></div>' +
-      '</div>' + extra + merged +
+      '</div>' + extra + logic + merged +
       '<div class="res-adv">' + r.advice.map(a => '<s>·</s> ' + a).join('<br>') + '</div></div>';
   }
 
@@ -1849,6 +2125,16 @@
     const wid = (room.sides || {})[side];
     const wall = M.walls.find(w => w.id === wid);
     if (!wall) { ai('这间房找不到对应的墙。'); return; }
+    const fc0 = C.fireCheck && C.fireCheck('door', { wall: wall, room: room, w: p.width || 1.0, h: p.doorH || 2.1 });
+    if (fc0 && fc0.blocks && fc0.blocks.length) {
+      focusSoft(room);
+      S.highlightWall(wall, 0xdd534f);
+      const detail = fc0.blocks.map(b => '<s>·</s> ' + b.t).join('<br>');
+      ai(room.num + ' ' + (room.use || '') + ' ' + N.SIDE_CN[side] + '墙不允许开门：' + fc0.blocks[0].t,
+        '<div class="res bad"><div class="res-top"><span class="k">规范不允许</span><span class="tag">规范拦截</span></div>' +
+        '<div class="res-adv">' + detail + '</div></div>' + fireGuideHtml(fc0.blocks));
+      return;
+    }
     const swap = doorSideNote(room, p.sideRel || p.side, side);
 
     const w = p.width || 1.0, h = p.doorH || 2.1;
@@ -1967,16 +2253,16 @@
         '<div class="res ok"><div class="res-top"><span class="k">可以开</span><span class="tag">没有碰撞</span></div>' +
         '<div class="res-grid"><div><i>门宽</i><b>' + p.width.toFixed(2) + ' m</b></div>' +
         '<div><i>门高</i><b>' + p.height.toFixed(2) + ' m</b></div></div>' + warnTxt + '</div>');
-      if ((chk.warns || []).length) ai(chk.warns[0] + '，先记一笔。', null, false);
       doorPointChips(room, sideOfWall(room, wall) || p.side, p.width, p.height, '再挑个位置');
     } else {
       ST.mode = 'idle'; S.mode = 'idle';
       finishMode();
       S.highlightWall(wall, 0xdd534f);
       const list2 = chk.blocks.map(b => '<s>·</s> ' + b.t).join('<br>');
-      ai('这个位置不行，门会撞上东西。',
-        '<div class="res bad"><div class="res-top"><span class="k">开不了</span><span class="tag">有碰撞</span></div>' +
-        '<div class="res-adv">' + list2 + '</div></div>');
+      const isFirePD = chk.blocks.some(b => b.k === 'fire');
+      ai(isFirePD ? ('规范不允许在此开门：' + chk.blocks[0].t) : '这个位置不行，门会撞上东西。',
+        '<div class="res bad"><div class="res-top"><span class="k">' + (isFirePD ? '规范不允许' : '开不了') + '</span><span class="tag">' + (isFirePD ? '规范拦截' : '有碰撞') + '</span></div>' +
+        '<div class="res-adv">' + list2 + '</div></div>' + fireGuideHtml(chk.blocks));
 
       const cs = [];
       /* 先看是不是"刚刚撤掉的那扇门"：用户撤了再点回来，多半就是想原样开回去。
@@ -2098,21 +2384,52 @@
 
   function startValve(p) {
     const room = p.room;
+    const rawTxt = String(p.text || '');
+    const wantSys = p.system || (/水阀|给水|水管|停水/.test(rawTxt) ? 'water'
+      : (/气阀|医用气|医气|供氧|氧气|停气/.test(rawTxt) ? 'medgas'
+      : (/风阀|新风|空调|送风/.test(rawTxt) ? 'hvac' : null)));
+    const wantOpen = p.valveAction === 'open';
+    const actWord = wantOpen ? '打开' : '关闭';
     let v = null;
-    // 点名了阀号就直接用（大模型/工具会这么传）
     if (p.valve) v = M.valves.find(x => x.id === p.valve || x.name === p.valve) || null;
     if (!v && room) {
-      const cands = M.valves.filter(x => x.room === room.id);
+      let cands = M.valves.filter(x => x.room === room.id);
+      if (wantSys) {
+        const sc = cands.filter(x => (x.system || 'hvac') === wantSys);
+        if (sc.length) cands = sc;
+        else {
+          const flSc = M.valves.filter(x => x.floor === room.floor && (x.system || 'hvac') === wantSys);
+          cands = flSc.filter(x => (x.serves || []).indexOf(room.id) >= 0);
+          if (!cands.length) cands = flSc.filter(x => x.kind === 'main');
+        }
+      } else {
+        // 多级澄清：同一房间存在水/气/风多专业阀门且用户未指明专业时，先追问确认再动作
+        const sysList = [];
+        cands.forEach(x => { const sy = x.system || 'hvac'; if (sysList.indexOf(sy) < 0) sysList.push(sy); });
+        if (sysList.length > 1) {
+          const A = window.BIM.agent;
+          const sysCn = { hvac: '新风风阀', water: '医用给水水阀', medgas: '医用气体阀' };
+          A.mem.clarify = { intent: 'valve', room: room.num, floor: room.floor, action: wantOpen ? 'open' : 'close', options: sysList };
+          ai(room.num + ' ' + (room.use || '') + ' 同时配有 ' + sysList.map(k => sysCn[k] || k).join('、') + '，请问您要' + actWord + '哪一类阀门？');
+          chips(sysList.map(k => ({
+            label: actWord + (sysCn[k] || k),
+            fn: () => {
+              A.mem.clarify = null;
+              startValve({ room: room, system: k, valveAction: wantOpen ? 'open' : 'close', text: actWord + sysCn[k] });
+            }
+          })));
+          return;
+        }
+      }
       v = cands.find(x => x.kind === 'main') || cands.find(x => x.kind === 'zone') || cands[0];
       if (!v) {
         const cx = (room.x0 + room.x1) / 2, cy = (room.y0 + room.y1) / 2;
-        v = M.valves.filter(x => x.floor === room.floor)
+        v = M.valves.filter(x => x.floor === room.floor && (!wantSys || (x.system || 'hvac') === wantSys))
           .sort((a, b) => (Math.hypot(a.pos[0] - cx, a.pos[1] - cy) - Math.hypot(b.pos[0] - cx, b.pos[1] - cy)))[0];
       }
     }
-    if (!v) { ai('要关哪个阀？说个房间就行，比如「4 楼 405」。'); return; }
+    if (!v) { ai('要' + actWord + '哪个阀？说个房间与专业即可，比如「关 3 楼 301 水阀」或「关 1 楼 105 医气总阀」。'); return; }
     ST.mode = 'valve'; S.mode = 'valve';
-    const wantOpen = p.valveAction === 'open';
     toggleValve(v, wantOpen, true);
   }
 
@@ -2132,11 +2449,25 @@
     setMode('阀门 · 点阀件任意开关', cancelMode);
 
     const names = rooms.map(r => r.num).join('、');
-    if (open) {
-      ai(v.name + ' 已经打开，' + (rooms.length ? names + ' 的送风恢复了。' : '系统恢复正常。'));
+    const vsys = v.system || 'hvac';
+    const medWord = vsys === 'water' ? '供水' : vsys === 'medgas' ? '医用供气' : '送风';
+    const stopWord = vsys === 'water' ? '停水' : vsys === 'medgas' ? '停气' : '停风';
+    if (!isPro()) {
+      if (open) {
+        ai(v.name + ' 已开启' + (rooms.length ? '，恢复房间：' + names + '。' : '。'));
+      } else {
+        ai(v.name + ' 已关闭，' + (rooms.length ? stopWord + '影响 ' + rooms.length + ' 间：' + names + '（地板已高亮）。' : '无下游影响。'));
+      }
     } else {
-      ai(v.name + ' 关掉了，' + (rooms.length ? '有 ' + rooms.length + ' 个房间会没风：' + names + '。' : '暂时没有房间受影响。'));
-      if (rooms.length > 4) ai('这层几乎整层都靠它供风，建议先通知使用方，别赶在工作时间关。', null, false);
+      const proCard = '<div class="res ' + (open ? 'ok' : 'warn') + '">' +
+        '<div class="res-top"><span class="k">' + v.id + ' · ' + v.name + '</span><span class="tag">' + (open ? '开启' : '关闭') + '</span></div>' +
+        '<div class="res-grid"><div><i>所属系统</i><b>' + (v.systemId || '-') + '</b></div><div><i>阀门型号</i><b>' + (v.model || '-') + '</b></div></div>' +
+        '<div class="res-grid"><div><i>执行机构</i><b>' + (v.actuator || '-') + '</b></div><div><i>BA点位</i><b>' + (v.baPoint || '-') + '</b></div></div>' +
+        '<div class="res-adv" style="border-top:1px solid #eef1f5"><s>·</s> 受影响房间及差异化影响（' + rooms.length + ' 间）：' + (rooms.length ? rooms.map(r => '<br>&nbsp;&nbsp;• <b>' + r.num + ' ' + (r.use || '') + '</b> → ' + roomImpactDesc(r, vsys)).join('') : '无') +
+        (vsys === 'medgas' && !open ? '<br><s>·</s> <b>医疗安全提示（GB 50751-2012）：</b>关闭医用气体阀前须确认手术室/ICU/病房备用气源已切换就绪！' : '') +
+        (rooms.length > 4 && !open ? '<br><s>·</s> 该阀为楼层/分区主干阀，建议检修前挂牌上锁（LOTO）并通知病区护士站。' : '') +
+        '</div></div>';
+      ai(v.name + '（' + v.id + '）已' + (open ? '打开，恢复' + medWord : '关闭，' + stopWord + '影响 ' + rooms.length + ' 间房：' + (names || '无')) + '。', proCard);
     }
     ST.lastValve = v;
     // 阀门也算上下文：下一句「那 3 楼呢」能接着问
@@ -2155,7 +2486,7 @@
 
   function showTopo(v, im) {
     const p = $('pTopo');
-    $('topoTitle').textContent = '送风管路 · ' + v.name;
+    $('topoTitle').textContent = (v.system === 'water' ? '给水管路 · ' : v.system === 'medgas' ? '医气管路 · ' : '送风管路 · ') + v.name;
     const hasTree = M.valves.some(x => x.parent);
     let treeHtml = '';
 
@@ -2190,7 +2521,7 @@
           '<div class="tp-row" data-ri="' + i + '">' +
           '<span class="tp-no">' + (i + 1) + '</span>' +
           '<span class="tp-txt"><b>' + (p2.names.length ? p2.names.join('、') : '仅管路') + '</b>' +
-          '<i>' + p2.ids.length + ' 段风管</i></span>' +
+          '<i>' + p2.ids.length + (v.system === 'water' ? ' 段水管' : v.system === 'medgas' ? ' 段医气管' : ' 段风管') + '</i></span>' +
           '<button class="tp-go">高亮</button></div>'
         ).join('') +
         (paths.length > 6 ? '<div class="tp-more">还有 ' + (paths.length - 6) + ' 条同向路径</div>' : '');
@@ -2246,21 +2577,64 @@
   function endFlowVisual() {
     if (ST.flowOn) {
       ST.flowOn = false;
-      S.setFlow(false);
+      S.setFlow(false, null);
+      S.resetMepHighlight && S.resetMepHighlight();
       S.clearRoute && S.clearRoute();
     }
   }
 
   /* 反过来：要讲影响就先把这一层的风管露出来、聚焦到那层，再把流向打开 */
+
+  /* 按「管线专业 × 医疗科室用途」生成差异化房间影响关系（水/气/暖/弱电/电各不相同） */
+  function roomImpactDesc(r, sys) {
+    const u = (r && r.use) || '';
+    if (sys === 'water') {
+      if (/手术|刷手/.test(u)) return '无菌刷手与手术冲洗停水（暂停接台）';
+      if (/血透|纯水/.test(u)) return 'RO反渗透纯水制备中断，血透治疗暂停';
+      if (/检验|采血|内镜|洗消|清洗|污洗/.test(u)) return '设备冲洗与检验用水中断';
+      if (/ICU|抢救|病房|套房/.test(u)) return '病区卫生间及护理洗漱停水';
+      return '生活及医用给水暂停';
+    }
+    if (sys === 'medgas') {
+      if (/手术|ICU|抢救/.test(u)) return '中心供氧O₂/负压吸引中断（一级生命支持风险）';
+      if (/高压氧/.test(u)) return '加压氧源供给中断';
+      if (/病房|套房|复苏/.test(u)) return '床头吸氧及负压吸引终端停用';
+      return '医用气体终端停用';
+    }
+    if (sys === 'weak') {
+      if (/护士|护理|导诊/.test(u)) return 'HIS医护工作站与呼叫主机离线';
+      if (/手术|ICU/.test(u)) return '中央监护联网与手术示教信号中断';
+      if (/病房|套房/.test(u)) return '床头呼叫对讲与门禁监控离线';
+      return '医疗内网及弱电终端离线';
+    }
+    if (/手术|ICU/.test(u)) return '百级/万级洁净正压压差丧失，洁净度降级';
+    if (/隔离/.test(u)) return '负压防扩散气压屏障失效（高风险）';
+    if (/MRI|CT|DR|机房/.test(u)) return '精密设备恒温散热新风中断';
+    return '新风换气与空调送风停止';
+  }
+
   function beginFlowVisual(v, im) {
     if (!ST.ducts) { ST.ducts = true; S.setDuctsVisible(true); }
     if (v && v.floor && S.focus !== v.floor) {
       ST.focus = v.floor;
       S.setFocus(v.floor, false);
     }
+    const vsys = (v && v.system) || 'hvac';
+    const hitIds = [];
+    ((im && im.paths) || []).forEach(p => (p.ids || []).forEach(id => { if (hitIds.indexOf(id) < 0) hitIds.push(id); }));
+    // 若 paths 未含阀门所在直管或下游支管，自动补全本阀门直接关联的受影响管段
+    if (!hitIds.length && v && v.duct) hitIds.push(v.duct);
+    if (!hitIds.length && v && window.BIM.routes) {
+      const idx = window.BIM.routes.index(M);
+      const starts = (v.duct ? [v.duct] : []).concat(
+        (M.ducts || []).filter(du => du.floor === v.floor && (du.system || 'hvac') === vsys && (v.serves || []).some(rid => (du.rooms || []).indexOf(rid) >= 0)).map(du => du.id)
+      );
+      starts.forEach(id => { if (hitIds.indexOf(id) < 0) hitIds.push(id); });
+    }
+    if (S.focusMepSystem) S.focusMepSystem(vsys, hitIds);
     const d = window.BIM.detail;
     if (d && d.setFlow) {
-      S.setFlow(true);
+      S.setFlow(true, vsys, hitIds);
       ST.flowOn = true;
     } else if (im) {
       S.highlightRoute(allRouteIds(im));     // 没有真实感层时退回"整条路由涂色"
@@ -2283,30 +2657,67 @@
         kv('所在楼层', r.floor + ' F') + kv('楼面标高', '+' + r.elev.toFixed(2) + ' m') +
         kv('活荷载标准值', r.live.toFixed(1) + ' kN/m²') + kv('分区', ZONE[r.zone] || r.zone || '—') +
         kv('板厚 / 混凝土', (r.slab.thk * 1000) + ' mm / ' + r.slab.grade) +
-        kv('房间里的设备', eqs.length ? eqs.length + ' 台' : '空着');
+        kv('房间里的设备', eqs.length ? eqs.length + ' 台' : '空着') +
+        (r.department ? kv('使用部门', r.department) : '') +
+        (r.workstations != null ? kv('额定定员', r.workstations + ' 人') : '') +
+        (r.netHeight ? kv('室内净高 / 容积', r.netHeight.toFixed(2) + ' m / ' + (r.volume || (r.area * r.netHeight).toFixed(1)) + ' m³') : '') +
+        (r.fireZone ? kv('防火分区 / 等级', r.fireZone + ' · ' + (r.fireRating || '二级')) : '') +
+        (r.floorFinish ? kv('地面构造', r.floorFinish) : '') +
+        (r.ceilFinish ? kv('吊顶构造', r.ceilFinish) : '') +
+        (r.envStd ? kv('环境标准', r.envStd) : '') +
+        (r.gbCode ? kv('GB/T 51269 编码', r.gbCode) : '') +
+        (r.guid ? kv('IFC GlobalId', r.guid) : '');
       ST.selRoom = r;
     } else if (hit.kind === 'column') {
       title = '框架柱 · ' + d.id;
       html = kv('截面', (d.s * 1000).toFixed(0) + '×' + (d.s * 1000).toFixed(0) + ' mm') +
         kv('柱高', d.h.toFixed(2) + ' m') + kv('所在楼层', d.floor + ' F') +
         kv('柱底标高', '+' + d.z.toFixed(2) + ' m') +
-        kv('轴网位置', 'X ' + d.x.toFixed(2) + ' / Y ' + d.y.toFixed(2));
+        kv('轴网位置', 'X ' + d.x.toFixed(2) + ' / Y ' + d.y.toFixed(2)) +
+        (d.grade ? kv('混凝土 / 钢筋', d.grade + ' / ' + (d.steel || 'HRB400')) : '') +
+        (d.rebarMain ? kv('纵向主筋', d.rebarMain) : '') +
+        (d.rebarTie ? kv('箍筋配置', d.rebarTie) : '') +
+        (d.fireRating ? kv('耐火极限 / 抗震', d.fireRating + ' · ' + (d.seismicGrade || '二级')) : '') +
+        (d.gbCode ? kv('GB/T 51269 编码', d.gbCode) : '') +
+        (d.guid ? kv('IFC GlobalId', d.guid) : '');
     } else if (hit.kind === 'beam') {
       const len = Math.hypot(d.b[0] - d.a[0], d.b[1] - d.a[1]);
       title = '框架梁 · ' + d.id;
       html = kv('截面', (d.w * 1000).toFixed(0) + '×' + (d.h * 1000).toFixed(0) + ' mm') +
         kv('跨度', len.toFixed(2) + ' m') + kv('走向', d.axis === 'x' ? 'X 向（南北）' : 'Y 向（东西）') +
-        kv('梁顶标高', '+' + d.a[2].toFixed(2) + ' m') + kv('所在楼层', d.floor + ' F');
+        kv('梁顶标高', '+' + d.a[2].toFixed(2) + ' m') + kv('所在楼层', d.floor + ' F') +
+        (d.grade ? kv('混凝土 / 钢筋', d.grade + ' / ' + (d.steel || 'HRB400')) : '') +
+        (d.rebarMain ? kv('主筋配置', d.rebarMain) : '') +
+        (d.rebarTie ? kv('箍筋配置', d.rebarTie) : '') +
+        (d.fireRating ? kv('耐火极限', d.fireRating) : '') +
+        (d.gbCode ? kv('GB/T 51269 编码', d.gbCode) : '') +
+        (d.guid ? kv('IFC GlobalId', d.guid) : '');
     } else if (hit.kind === 'equip') {
       title = d.name;
       const r = ST.last && ST.last.equip && ST.last.equip.id === d.id ? ST.last : null;
       const fi = faceInfo(M.rooms.find(x => x.id === d.room), d);
+      const libItem = (M.equipmentLibrary || []).find(x => x.id === d.lib || x.name === d.name) || {};
+      const mfg = d.manufacturer || libItem.manufacturer;
+      const mod = d.model || libItem.model;
+      const pwr = d.powerKw != null ? d.powerKw : libItem.powerKw;
+      const volt = d.voltage || libItem.voltage;
+      const mcyc = d.maintCycleDays || libItem.maintCycleDays;
+      const mitems = d.maintItems || libItem.maintItems;
+      const cert = d.certNo || libItem.certNo;
+      const gbc = d.gbCode || libItem.gbCode;
       html = kv('设备编号', d.id) + kv('单重', (d.weight / 1000).toFixed(2) + ' t') +
         kv('外形尺寸', d.w.toFixed(2) + '×' + d.d.toFixed(2) + '×' + d.h.toFixed(2) + ' m') +
         kv('所在楼层', d.floor + ' F') + kv('所在房间', (M.rooms.find(x => x.id === d.room) || {}).num || '—') +
         kv('放置坐标', d.x.toFixed(2) + ', ' + d.y.toFixed(2)) +
         (fi ? kv('正面朝向', faceTxt(fi).replace('正面朝', '').replace('，背靠', ' · 背靠')) : '') +
-        (r ? kv('安全系数', C.fmt(r.K), r.v.cls) + kv('最多可放', (r.Pmax_kg / 1000).toFixed(2) + ' t') : '');
+        (r ? kv('安全系数', C.fmt(r.K), r.v.cls) + kv('最多可放', (r.Pmax_kg / 1000).toFixed(2) + ' t') : '') +
+        (mfg ? kv('生产厂家', mfg) : '') +
+        (mod ? kv('型号规格', mod) : '') +
+        (pwr != null ? kv('额定功率 / 电源', pwr + ' kW · ' + (volt || '380V')) : '') +
+        (mcyc ? kv('维保周期', '每 ' + mcyc + ' 天') : '') +
+        (mitems ? kv('维保内容', mitems) : '') +
+        (cert ? kv('合规证照', cert) : '') +
+        (gbc ? kv('GB/T 51269 编码', gbc) : '');
       ST.sel = d;
     } else if (hit.kind === 'slab') {
       const room = M.rooms.find(r => r.id === d.room);
@@ -2315,18 +2726,32 @@
         kv('面积', (room ? room.area : 0) + ' m²') +
         kv('板厚', (d.thk * 1000) + ' mm') + kv('混凝土', d.slab.grade) +
         kv('配筋', 'φ' + d.slab.dia + '@' + d.slab.sp) +
-        kv('活荷载标准值', room.live.toFixed(1) + ' kN/m²');
+        kv('活荷载标准值', room.live.toFixed(1) + ' kN/m²') +
+        (d.slab && d.slab.asx ? kv('配筋面积 As', d.slab.asx + ' mm²/m (' + (d.slab.steel || 'HRB400') + ')') : '') +
+        (d.spanType ? kv('受力体系', d.spanType) : '') +
+        (d.fireRating ? kv('耐火极限', d.fireRating) : '') +
+        (d.gbCode ? kv('GB/T 51269 编码', d.gbCode) : '') +
+        (d.guid ? kv('IFC GlobalId', d.guid) : '');
       ST.selRoom = room;
     } else if (hit.kind === 'wall') {
       title = '墙 · ' + d.name;
       html = kv('类型', d.kind === 'ext' ? '外墙' : (d.kind === 'corr' ? '走廊隔墙' : '内隔墙')) +
         kv('厚度', (d.t * 1000) + ' mm') + kv('高度', d.h.toFixed(2) + ' m') +
         kv('所属房间', d.rooms.join(' / ') || '—') +
-        kv('洞口', d.openings.length + ' 个');
+        kv('洞口', d.openings.length + ' 个') +
+        (d.fireRating ? kv('耐火极限 / 隔声', d.fireRating + (d.acousticRating ? ' · ' + d.acousticRating : '')) : '') +
+        (d.materialSummary ? kv('构造层次', d.materialSummary) : '') +
+        (d.gbCode ? kv('GB/T 51269 编码', d.gbCode) : '') +
+        (d.guid ? kv('IFC GlobalId', d.guid) : '');
     } else if (hit.kind === 'door') {
       title = '门 · ' + d.name;
       html = kv('编号', d.name) + kv('宽度', d.w.toFixed(2) + ' m') + kv('高度', d.h.toFixed(2) + ' m') +
-        kv('所在墙', d.wall) + kv('状态', d.added ? '新增' : '原有');
+        kv('所在墙', d.wall) + kv('状态', d.added ? '新增' : '原有') +
+        (d.fireRating ? kv('防火与类型', d.fireRating) : '') +
+        (d.frameMaterial ? kv('门框 / 门扇', d.frameMaterial + (d.panelMaterial ? ' · ' + d.panelMaterial : '')) : '') +
+        (d.hardware ? kv('五金配置', d.hardware) : '') +
+        (d.gbCode ? kv('GB/T 51269 编码', d.gbCode) : '') +
+        (d.guid ? kv('IFC GlobalId', d.guid) : '');
     } else if (hit.kind === 'window') {
       title = '窗 · ' + (d.name || '窗');
       const wr = (d.rooms || []).map(id => (M.rooms.find(r => r.id === id) || {}).num).filter(Boolean);
@@ -2334,8 +2759,13 @@
         kv('高度', (d.h || 0).toFixed(2) + ' m') + kv('窗台高', ((d.sill || 0)).toFixed(2) + ' m') +
         kv('窗顶标高', ((d.sill || 0) + (d.h || 0)).toFixed(2) + ' m') +
         kv('所在墙', d.wall || '—') + kv('所属房间', wr.join(' / ') || '—') +
-        kv('状态', d.added ? '新增' : '原有');
-    } else if (hit.kind === 'duct') {
+        kv('状态', d.added ? '新增' : '原有') +
+        (d.frameMaterial ? kv('型材框料', d.frameMaterial) : '') +
+        (d.glazing ? kv('玻璃配置', d.glazing) : '') +
+        (d.uValue ? kv('传热系数 / 气密', 'U=' + d.uValue + ' W/(m²·K) · ' + (d.airtightClass || '8级')) : '') +
+        (d.gbCode ? kv('GB/T 51269 编码', d.gbCode) : '') +
+        (d.guid ? kv('IFC GlobalId', d.guid) : '');
+    } else if (hit.kind === 'duct') { showMepLayerBar(true, (hit.data && hit.data.system) || 'hvac');
       const idx = M._routes || window.BIM.routes.prepare(M);
       const rs = (idx.ductRooms[d.id] || []).map(id => (M.rooms.find(r => r.id === id) || {}).num).filter(Boolean);
       const vs = (idx.ductValve[d.id] || []).map(id => (M.valves.find(v => v.id === id) || {}).name).filter(Boolean);
@@ -2344,14 +2774,25 @@
         kv('长度', Math.hypot(d.b[0] - d.a[0], d.b[1] - d.a[1], d.b[2] - d.a[2]).toFixed(2) + ' m') +
         kv('管中标高', d.a[2].toFixed(2) + ' m') +
         kv('经过房间', rs.length ? rs.join('、') : '—') +
-        kv('相关阀件', vs.length ? vs.join('、') : '—');
+        kv('相关阀件', vs.length ? vs.join('、') : '—') +
+        (d.systemId ? kv('所属系统', d.systemId + (d.medium ? ' · ' + d.medium : '')) : '') +
+        (d.flowRate ? kv('设计风量 / 风速', d.flowRate + ' m³/h · ' + (d.velocity || 3.5) + ' m/s') : '') +
+        (d.material ? kv('板材 / 保温', d.material + (d.insulation ? ' + ' + d.insulation : '')) : '') +
+        (d.gbCode ? kv('GB/T 51269 编码', d.gbCode) : '') +
+        (d.guid ? kv('IFC GlobalId', d.guid) : '');
     } else if (hit.kind === 'valve') {
       title = '阀 · ' + d.name;
       const rooms = valveImpact(d).rooms;
       html = kv('类型', { main: '楼层总阀', zone: '分区阀', room: '支管阀' }[d.kind] || '阀件') +
         kv('所在房间', (M.rooms.find(r => r.id === d.room) || {}).num || d.room || '—') +
         kv('状态', d.open ? '开启' : '关闭', d.open ? 'ok' : 'bad') +
-        kv('影响房间', rooms.length + ' 间');
+        kv('影响房间', rooms.length + ' 间') +
+        (d.systemId ? kv('所属系统', d.systemId) : '') +
+        (d.model ? kv('型号 / 厂家', d.model + (d.manufacturer ? ' · ' + d.manufacturer : '')) : '') +
+        (d.actuator ? kv('执行机构', d.actuator) : '') +
+        (d.baPoint ? kv('BA 监控点位', d.baPoint) : '') +
+        (d.gbCode ? kv('GB/T 51269 编码', d.gbCode) : '') +
+        (d.guid ? kv('IFC GlobalId', d.guid) : '');
       ST.lastValve = d;
     }
     $('propsTitle').textContent = title;
@@ -2405,7 +2846,7 @@
       'td:last-child{text-align:right;font-weight:600}.f{font-family:monospace;background:#f6f8fa;padding:8px;border-radius:6px;font-size:12px}' +
       '.concl{background:#e7f7f4;padding:14px;border-radius:8px;margin-top:12px}.sub{color:#888;font-size:12px}</style>' +
       '<h1>单板承载力校核计算书</h1>' +
-      '<div class="sub">AIbim 运维系统 · 滨海科创中心 A 座 · ' + r.room.num + ' 室 · ' + new Date().toLocaleString('zh-CN') + '</div>' +
+      '<div class="sub">AIbim 运维系统 · 滨海市立第一医院 · 医技住院综合楼 A 座 · ' + r.room.num + ' 室 · ' + new Date().toLocaleString('zh-CN') + '</div>' +
       C.book(r) + '</body></html>';
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const a = document.createElement('a');
@@ -2415,23 +2856,71 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 3000);
   }
 
-  /* ---------------- 设备库 ---------------- */
+  /* ---------------- 设备库（可滚动缩略图卡片 + 点击模型落位 + 语音联动） ---------------- */
+  function eqThumbSvg(e) {
+    const c = e.color || '#2b7de9';
+    const sh = e.shape || 'box';
+    if (sh === 'mri' || sh === 'ct') {
+      return '<svg viewBox="0 0 64 48"><rect x="6" y="34" width="52" height="6" rx="2" fill="#cbd5e1"/><circle cx="26" cy="22" r="14" fill="#fff" stroke="' + c + '" stroke-width="4"/><circle cx="26" cy="22" r="6.5" fill="#1e293b"/><rect x="28" y="25" width="28" height="5" rx="2" fill="' + c + '"/></svg>';
+    }
+    if (sh === 'hbo') {
+      return '<svg viewBox="0 0 64 48"><rect x="8" y="13" width="44" height="22" rx="11" fill="#fff" stroke="' + c + '" stroke-width="3"/><circle cx="22" cy="24" r="4" fill="#bae6fd" stroke="#475569" stroke-width="1.5"/><circle cx="36" cy="24" r="4" fill="#bae6fd" stroke="#475569" stroke-width="1.5"/><rect x="14" y="35" width="32" height="5" rx="2" fill="#64748b"/></svg>';
+    }
+    if (sh === 'linac' || sh === 'dsa') {
+      return '<svg viewBox="0 0 64 48"><rect x="10" y="10" width="14" height="28" rx="2" fill="#fff" stroke="' + c + '" stroke-width="2.5"/><path d="M24 14h20v8H34v6h-6v-6h-4z" fill="' + c + '"/><rect x="26" y="32" width="28" height="5" rx="2" fill="#334155"/><rect x="36" y="37" width="8" height="6" fill="#94a3b8"/></svg>';
+    }
+    if (sh === 'orbed') {
+      return '<svg viewBox="0 0 64 48"><ellipse cx="34" cy="11" rx="11" ry="3.5" fill="#e0f2fe" stroke="' + c + '" stroke-width="2"/><path d="M16 11h18M16 11v25" stroke="#64748b" stroke-width="2"/><rect x="16" y="26" width="36" height="6" rx="2" fill="' + c + '"/><rect x="30" y="32" width="8" height="10" fill="#475569"/></svg>';
+    }
+    if (sh === 'dialysis') {
+      return '<svg viewBox="0 0 64 48"><rect x="20" y="14" width="20" height="26" rx="3" fill="#fff" stroke="' + c + '" stroke-width="2.5"/><rect x="23" y="7" width="14" height="9" rx="1.5" fill="#0ea5e9"/><circle cx="26" cy="24" r="3" fill="' + c + '"/><circle cx="34" cy="24" r="3" fill="#0284c7"/><line x1="45" y1="8" x2="45" y2="38" stroke="#64748b" stroke-width="2"/></svg>';
+    }
+    if (sh === 'fridge' || sh === 'sterilizer' || sh === 'cabinet') {
+      return '<svg viewBox="0 0 64 48"><rect x="14" y="6" width="36" height="36" rx="3" fill="#fff" stroke="' + c + '" stroke-width="2.5"/><rect x="19" y="14" width="12" height="23" rx="1" fill="#e0f2fe"/><rect x="33" y="14" width="12" height="23" rx="1" fill="#e0f2fe"/><rect x="24" y="9" width="16" height="3" rx="1" fill="' + c + '"/></svg>';
+    }
+    if (sh === 'o2gen' || sh === 'vacuum' || sh === 'compressor' || sh === 'pump') {
+      return '<svg viewBox="0 0 64 48"><rect x="8" y="34" width="48" height="6" rx="2" fill="#475569"/><rect x="13" y="12" width="10" height="22" rx="5" fill="' + c + '"/><rect x="26" y="12" width="10" height="22" rx="5" fill="#fff" stroke="' + c + '" stroke-width="2.5"/><rect x="40" y="18" width="12" height="16" rx="2" fill="#e2e8f0" stroke="#64748b" stroke-width="1.5"/></svg>';
+    }
+    if (sh === 'lab' || sh === 'dr') {
+      return '<svg viewBox="0 0 64 48"><rect x="8" y="24" width="48" height="16" rx="2" fill="#fff" stroke="' + c + '" stroke-width="2.5"/><rect x="12" y="12" width="12" height="12" rx="1.5" fill="' + c + '"/><rect x="27" y="12" width="12" height="12" rx="1.5" fill="#94a3b8"/><rect x="42" y="14" width="10" height="10" rx="1.5" fill="#38bdf8"/></svg>';
+    }
+    return '<svg viewBox="0 0 64 48"><rect x="8" y="14" width="48" height="24" rx="3" fill="' + c + '" opacity=".9"/><circle cx="20" cy="14" r="5" fill="#334155"/><circle cx="32" cy="14" r="5" fill="#334155"/><circle cx="44" cy="14" r="5" fill="#334155"/><rect x="14" y="22" width="36" height="3" fill="#fff" opacity=".6"/><rect x="14" y="28" width="36" height="3" fill="#fff" opacity=".6"/></svg>';
+  }
+
   function openEquip() {
     const body = $('equipBody');
-    body.innerHTML = M.equipmentLibrary.map(e =>
-      '<div class="eq-item" data-id="' + e.id + '"><span class="eq-dot" style="background:' + e.color + '"></span>' +
-      '<span class="eq-n">' + e.name + '</span><span class="eq-w">' + (e.weight / 1000).toFixed(1) + ' t</span></div>'
-    ).join('');
-    body.querySelectorAll('.eq-item').forEach(el => {
+    const curId = ST.device ? ST.device.id : '';
+    const cards = M.equipmentLibrary.map(e => {
+      const selCls = e.id === curId ? ' sel' : '';
+      const cat = e.cat || '医用设备';
+      const dim = (e.w || 1).toFixed(1) + '×' + (e.d || 1).toFixed(1) + 'm';
+      const photoUrl = 'assets/equip/' + encodeURIComponent(e.id) + '.jpg';
+      return '<div class="eq-card' + selCls + '" data-id="' + e.id + '">' +
+        '<div class="eq-thumb"><span class="eq-cat">' + cat + '</span>' +
+        '<img src="' + photoUrl + '" alt="' + e.name + '" onerror="this.remove()"></div>' +
+        '<div class="eq-n" title="' + e.name + '">' + e.name + '</div>' +
+        '<div class="eq-meta"><span>' + dim + '</span><span>' + (e.weight / 1000).toFixed(2) + ' t</span></div></div>';
+    }).join('');
+    body.innerHTML = '<div class="eq-grid">' + cards + '</div>';
+    body.querySelectorAll('.eq-card').forEach(el => {
       el.onclick = () => {
         const e = M.equipmentLibrary.find(x => x.id === el.dataset.id);
+        if (!e) return;
         ST.device = e;
+        if (window.BIM.agent && window.BIM.agent.mem && window.BIM.agent.mem.ctx) {
+          window.BIM.agent.mem.ctx.device = e.name;
+        }
         $('pEquip').hidden = true;
-        if (ST.mode === 'place' && ST.pending) {
+        if (ST.mode === 'place' && ST.pending && ST.pending.room) {
           ST.pending.device = e;
-          ai('换成 ' + e.name + ' 了，在 ' + ST.pending.room.num + ' 室里点一下位置。');
+          setMode('点击落位 · ' + e.name + ' → ' + ST.pending.room.num + ' 室', cancelMode);
+          toast('已切换为 ' + e.name + '，点击 ' + ST.pending.room.num + ' 室地板摆放');
         } else {
-          toast('已选 ' + e.name + '，说一句「放到 2 楼 202」');
+          ST.mode = 'place';
+          S.mode = 'place';
+          ST.pending = { device: e, room: null, anyRoom: true };
+          setMode('已选 ' + e.name + ' · 点击任意房间地板自动摆放（或语音放置）', cancelMode);
+          toast('已选 ' + e.name + '：点击任意房间地板自动落位，或直接语音说「放到某房间」');
         }
       };
     });
@@ -2483,26 +2972,138 @@
 
   /* 工具执行器：Agent 循环每调一次工具都走这里，
      顺便把"模型到底调了什么"记下来，诊断面板和回归脚本都看这份 */
+  let placedInTurn = [];   // 本轮已放置的设备列表：防止大模型多轮重试时误放两台同款设备
   async function toolExec(name, args) {
     const A = window.BIM.agent;
     const map = A.toolToStep || {};
+    args = Object.assign({}, args || {});
+    // ★ 防重放硬拦截：用户未要求多台时，若本轮已放过 1 台设备，禁止再次 place_equipment 产生第 2 台
+    if (name === 'place_equipment' && placedInTurn.length > 0 && !/[两二三四五2-9]\s*(?:台|个|套)|多台/.test(ST.lastUserText || '')) {
+      const prevEq = placedInTurn[placedInTurn.length - 1];
+      const prevRm = M.rooms.find(r => r.id === prevEq.room);
+      const tgtRm = args.room ? A.roomByNum(args.room, args.floor) : prevRm;
+      const prevPlate = prevRm && C.plateOf ? C.plateOf(prevRm) : null;
+      const samePlate = !!(tgtRm && prevRm && (tgtRm.id === prevRm.id || (prevPlate && prevPlate.ids && prevPlate.ids.indexOf(tgtRm.id) >= 0)));
+      if (samePlate) {
+        return { ok: true, say: '本轮已在该空间放好 1 台「' + prevEq.name + '」，不再重复放置第二台。', data: lastData };
+      }
+      // 若模型想换到另一间房，自动改走 move_equipment 搬过去而不是新放第二台
+      name = 'move_equipment';
+      args = { target: prevEq.name, room: args.room, floor: args.floor, pref: args.pref || 'center' };
+    }
     let step = null;
     if (map[name]) {
-      try { step = A.fillStep(Object.assign(map[name](args || {}), { text: '', tool: name })); }
+      try { step = A.fillStep(Object.assign(map[name](args), { text: '', tool: name })); }
       catch (e) { step = null; }
     }
-    const out = await window.BIM.mcp.call(name, args || {});
+    const beforeCnt = (ST.placed || []).length;
+    const out = await window.BIM.mcp.call(name, args);
+    if (name === 'place_equipment' && (ST.placed || []).length > beforeCnt) {
+      placedInTurn.push(ST.placed[ST.placed.length - 1]);
+    }
     if (step) { step.ok = !!(out && out.ok !== false); toolSteps.push(step); }
     return out;
   }
 
   async function send(text) {
+    text = String(text || '').trim(); if (!text) return;
     if (!text || busy) return;
     me(text);
     busy = true;
     ST.mute = false; ST.quiet = false;
     const typing = startTyping();
     const A = window.BIM.agent;
+
+    /* ── 多级提问澄清衔接：若上一轮挂起了待确认项（如多专业阀门选择），本轮直接消费用户回答并执行 ── */
+    ST.lastUserText = text;
+    placedInTurn = [];
+    const cnFloor = s => {
+      const m = /([1-5一二三四五])\s*[楼层Ff]/.exec(String(s || ''));
+      if (!m) return 0;
+      const map = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5 };
+      return map[m[1]] || Number(m[1]) || 0;
+    };
+
+    if (A && A.mem && A.mem.clarify) {
+      const cl = A.mem.clarify;
+      if (cl.intent === 'valve') {
+        const pickedSys = /水|给水|水管/.test(text) ? 'water'
+          : (/气|医气|氧/.test(text) ? 'medgas'
+          : (/风|新风|空调/.test(text) ? 'hvac' : null));
+        if (pickedSys) {
+          A.mem.clarify = null;
+          A.remember('user', text);
+          const rm = A.roomByNum(cl.room, cl.floor);
+          stopTyping(typing); busy = false;
+          startValve({ room: rm, system: pickedSys, valveAction: cl.action, text: text });
+          return;
+        }
+      } else if (cl.intent === 'asset_scope') {
+        const wantAll = /整栋|全楼|全部|总共|所有|全院|大楼/.test(text);
+        const pickedFl = cnFloor(text) || (/^[1-5]$/.test(text.trim()) ? Number(text.trim()) : 0);
+        const pickedRm = /([1-5]\d{2}[A-Za-z]?)/.exec(text);
+        if (wantAll || pickedFl || pickedRm) {
+          A.mem.clarify = null;
+          A.remember('user', text);
+          const nextArgs = Object.assign({}, cl.args || {});
+          if (wantAll) { nextArgs.floor = 0; nextArgs.scope = 'all'; }
+          else if (pickedRm) { nextArgs.room = pickedRm[1]; nextArgs.floor = Number(pickedRm[1][0]); nextArgs.scope = 'room'; }
+          else { nextArgs.floor = pickedFl; nextArgs.scope = 'floor'; }
+          stopTyping(typing); busy = false;
+          execAssetTool(cl.toolName, nextArgs);
+          return;
+        }
+      }
+      else if (cl.intent === 'circuit_branch') {
+        const E = window.BIM.elec;
+        const cands = E && E.list ? E.list(cl.floor).filter(c => c.kind === cl.kind) : [];
+        const wantAll = /全部|所有|都|三路|3路/.test(text);
+        let picked = null;
+        if (!wantAll && cands.length) {
+          if (/1|一|南/.test(text)) picked = cands[0];
+          else if (/2|二|北/.test(text)) picked = cands[1];
+          else if (/3|三|东|走廊/.test(text)) picked = cands[2];
+        }
+        if (wantAll || picked) {
+          A.mem.clarify = null;
+          A.remember('user', text);
+          stopTyping(typing); busy = false;
+          if (wantAll) {
+            for (let i = 0; i < cands.length; i++) {
+              await stepToggleCircuit({ floor: cl.floor, circuit: cands[i].id, power: cl.wantOff ? 'off' : 'on', action: cl.wantOff ? 'off' : 'on', text: text });
+            }
+          } else {
+            await stepToggleCircuit({ floor: cl.floor, circuit: picked.id, power: cl.wantOff ? 'off' : 'on', action: cl.wantOff ? 'off' : 'on', text: text });
+          }
+          return;
+        }
+      }
+      else if (cl.intent === 'need_target') {
+        const rmM = /([1-5]\d{2}[A-Za-z]?)/.exec(text);
+        if (rmM) {
+          A.mem.clarify = null;
+          A.remember('user', text);
+          stopTyping(typing); busy = false;
+          const cmdMap = {
+            door: '在' + rmM[1] + '室开个门',
+            window: '在' + rmM[1] + '室开个窗',
+            passage: '把' + rmM[1] + '室和隔壁打通',
+            doorsize: '把' + rmM[1] + '室的门拓宽到1.5米',
+            winsize: '把' + rmM[1] + '室的窗改宽到2.2米'
+          };
+          send(cmdMap[cl.act] || (rmM[1] + '室' + text));
+          return;
+        }
+      }
+      // 用户换了全新话题，自动清除旧澄清态
+      A.mem.clarify = null;
+    }
+
+    /* ── 统一模糊意图追问守卫：缺少目标房间/设备/阀门时，直接反问并给选项，绝不倾倒全楼清单 ── */
+    if (tryAmbiguousActionClarify(text, A)) {
+      stopTyping(typing); busy = false;
+      return;
+    }
 
     let plan = null, loopRes = null;
     lastSay = ''; lastHtml = ''; sayBuf = []; chipQ = []; lastData = null; toolSteps = [];
@@ -2551,7 +3152,27 @@
         } else {
           body = lastLocal || modelSay;
         }
-        if (body) ai(body, lastHtml || null, true);
+        // ★ 多步调用（如 打通→放核磁→拓门）时，最后一步拓门会覆盖 lastHtml/chipQ：
+        // 若本轮做过设备放/搬/重算（ST.last 有效），必须把安全系数计算卡片与可放房间建议完整保留下来
+        const didEquipCalc = toolSteps.some(s => s && s.ok !== false && (s.act === 'place' || s.act === 'move' || s.act === 'recalc' || s.act === 'passage'));
+        let finalHtml = lastHtml || '';
+        const hasKCard = /class="res[^"]*"[\s\S]*?(?:K=|安全系数)/.test(finalHtml);
+        if (didEquipCalc && ST.last && ST.sel && !hasKCard) {
+          finalHtml = card(ST.last) + (finalHtml ? '<div style="margin-top:8px">' + finalHtml + '</div>' : '');
+        }
+        if (didEquipCalc && ST.last && ST.sel) {
+          const extraCs = [];
+          if (ST.last.K < 1.3) {
+            extraCs.push({ label: '查看哪间能放', fn: () => showFeasibleRooms(ST.sel, ST.room) });
+            roomsFittingAll(ST.sel, ST.room && ST.room.id).slice(0, 2).forEach(x => {
+              extraCs.push({ label: '改放到 ' + x.room.num + ' 室（K=' + C.fmt(x.chk.K) + '）', fn: () => send('把刚才那台' + ST.sel.name + '搬到' + x.room.num + '室正中间') });
+            });
+          }
+          extraCs.push({ label: '看计算书', fn: () => openCalc() });
+          const curQ = chipQ.length ? chipQ[chipQ.length - 1] : [];
+          chipQ = [extraCs.concat(curQ)];
+        }
+        if (body) ai(body, finalHtml || null, loopRes.voice || true);
         else ai('这一步没办成，换个说法？比如「把空压机放到 5 楼 506 靠走廊」。');
         flushChips();
         paintAI();
@@ -2572,15 +3193,19 @@
           stopTyping(typing); busy = false;
           window.BIM._lastPlan = { source: 'llm', tools: [], steps: [], reply: loopRes.reply };
           ST.mute = false;
-          ai(loopRes.reply, null, true);
+          ai(loopRes.reply, null, loopRes.voice || true);
           flushChips(); paintAI(); notifyLLMDown();
           return;
         }
       }
     }
 
-    /* ② 循环这条路不通（没接大模型 / 模型不认 tools）：退回一句一规划 */
+    /* ② 循环这条路不通（没接大模型 / 模型不认 tools）：先拦截资产统计问答，再退回一句一规划 */
     if (!plan) {
+      if (await tryAssetStatsQuery(text)) {
+        stopTyping(typing); busy = false; paintAI(); notifyLLMDown();
+        return;
+      }
       try { plan = await A.plan(text); } catch (e) { plan = null; }
     }
     stopTyping(typing);
@@ -2589,7 +3214,10 @@
     window.BIM._lastPlan = plan;      // 调试用：看这句被拆成了什么
     notifyLLMDown();
 
-    if (!plan || !plan.steps || !plan.steps.length) { fallbackSay(text); return; }
+    if (!plan || !plan.steps || !plan.steps.length || (plan.steps.length === 1 && plan.steps[0].act === 'unknown')) {
+      if (await tryAssetStatsQuery(text)) return;
+      if (!plan || !plan.steps || !plan.steps.length) { fallbackSay(text); return; }
+    }
     await runPlan(plan, text);
   }
 
@@ -2671,6 +3299,7 @@
     remove: async step => stepRemove(step),
     replace: async step => stepReplace(step),
     resize: async step => stepResize(step),
+    recalc: async step => stepRecalc(step),
     devices: async step => stepDevices(step),
     clearance: async step => stepClearance(step),
     findroom: async step => stepFindRoom(step),
@@ -2679,6 +3308,7 @@
     doormove: async step => stepDoorMove(step),
     doorsize: async step => stepDoorSize(step),
     doorinfo: async step => stepDoorInfo(step),
+    doorcheck: async step => stepDoorCheck(step),
     doors: async step => stepDoors(step),
     wins: async step => stepWindows(step),
     wininfo: async step => stepWinInfo(step),
@@ -2847,6 +3477,63 @@
     return true;
   }
 
+  /* 校核某个房间「能不能开门」：逐面检查 4 面墙的建筑防火/放射/洁净/外墙规范与净宽条件 */
+  async function stepDoorCheck(step) {
+    const A = window.BIM.agent;
+    const room = step.roomRef || (step.room ? A.roomByNum(step.room, step.floor) : null) || A.mem.ctx.room;
+    if (!room) {
+      ai('要查哪一间房能不能开门？请告诉我房间号，比如「409 能开门吗」或「410 能开门吗」。');
+      return false;
+    }
+    focusSoft(room);
+    const sides = room.sides || {};
+    const okWalls = [], badWalls = [];
+    ['south', 'north', 'east', 'west'].forEach(sd => {
+      const wid = sides[sd];
+      if (!wid) return;
+      const wl = M.walls.find(x => x.id === wid);
+      if (!wl) return;
+      const sp = roomSpanOnWall(wl, room);
+      const midAt = (sp.lo + sp.hi) / 2;
+      const wTest = 1.2, hTest = 2.2;
+      const fc = C.fireCheck ? C.fireCheck('door', { wall: wl, room: room, at: midAt, w: wTest, h: hTest }) : { blocks: [] };
+      const sug = C.suggestDoorAt ? C.suggestDoorAt({ wall: wl, room: room, at: midAt, w: wTest, h: hTest, equipments: ST.placed.filter(e => e.floor === wl.floor), ignoreConduit: true }) : null;
+      const cn = (N.SIDE_CN && N.SIDE_CN[sd]) || sd;
+      const tag = wl.kind === 'ext' ? '外墙' : (wl.kind === 'corr' ? '走廊隔墙' : '内隔墙');
+      if (fc.blocks && fc.blocks.length) {
+        badWalls.push({ sd, cn, tag, reason: fc.blocks[0].t });
+      } else if (!sug || sug.at == null) {
+        badWalls.push({ sd, cn, tag, reason: '净长或障碍物余量不足，放不下 1.20m 标准门洞' });
+      } else {
+        okWalls.push({ sd, cn, tag, wall: wl });
+      }
+    });
+
+    if (!okWalls.length) {
+      const reasons = badWalls.map(b => '<s>·</s> <b>' + b.cn + '（' + b.tag + '）</b>：' + b.reason).join('<br>');
+      ai(room.num + ' 室（' + (room.use || '') + '）四面墙均不满足开门条件，规范不允许新开普通门。',
+        '<div class="res bad"><div class="res-top"><span class="k">规范不允许</span><span class="tag">不能开门</span></div>' +
+        '<div class="res-adv">' + reasons + '</div></div>');
+      lastData = { room: room.num, can_open_door: false, ok_sides: [], blocked_sides: badWalls.map(b => ({ side: b.sd, reason: b.reason })) };
+      return false;
+    }
+
+    const okTxt = okWalls.map(x => x.cn + '（' + x.tag + '）').join('、');
+    const detailRows = okWalls.map(x => '<s>·</s> <b>' + x.cn + '（' + x.tag + '）</b>：允许开设 ≥1.20m 防火门').concat(
+      badWalls.map(b => '<s>·</s> <b>' + b.cn + '（' + b.tag + '）</b>：不可开（' + b.reason + '）')
+    ).join('<br>');
+    ai(room.num + ' 室（' + (room.use || '') + '）可以在 ' + okTxt + ' 开门' +
+      (badWalls.length ? ('，其余 ' + badWalls.length + ' 面墙受规范或空间限制不能开。') : '。'),
+      '<div class="res ok"><div class="res-top"><span class="k">可以开门</span><span class="tag">' + okWalls.length + ' 面墙可行</span></div>' +
+      '<div class="res-adv">' + detailRows + '</div></div>');
+    chips(okWalls.slice(0, 3).map(x => ({
+      label: '在 ' + room.num + ' ' + x.cn + '开 1.2m 门',
+      fn: () => send('在' + room.num + '室' + x.cn + '开一个1.2米宽的门')
+    })));
+    lastData = { room: room.num, can_open_door: true, ok_sides: okWalls.map(x => x.sd) };
+    return true;
+  }
+
   async function stepDoor(step, auto) {
     const A = window.BIM.agent;
     const room = step.roomRef || (step.room ? A.roomByNum(step.room, step.floor) : null) || A.mem.ctx.room;
@@ -2882,10 +3569,11 @@
       if (dec.hits && dec.hits.length) showHoleConflict(wall, dec.hits, dec.plans);
       const bs = (dec.blocks && dec.blocks.length) ? dec.blocks : [{ t: dec.why || '这个位置开不了' }];
       const detail = bs.map(b => '<s>·</s> ' + b.t).join('<br>');
-      ai(room.num + ' ' + N.SIDE_CN[side] + '墙这个位置开不了 ' + w.toFixed(2) + ' 米宽的门：' + bs[0].t +
+      const isFireD = bs.some(b => b.k === 'fire');
+      ai(room.num + ' ' + N.SIDE_CN[side] + '墙不允许开 ' + w.toFixed(2) + ' 米宽的门：' + bs[0].t +
         ((dec.hits && dec.hits.length) ? '，墙里的线管也没有改线的余地' : ''),
-        '<div class="res bad"><div class="res-top"><span class="k">不建议开</span><span class="tag">有冲突</span></div>' +
-        '<div class="res-adv">' + detail + '</div></div>');
+        '<div class="res bad"><div class="res-top"><span class="k">' + (isFireD ? '规范不允许' : '不允许开') + '</span><span class="tag">' + (isFireD ? '规范拦截' : '有冲突') + '</span></div>' +
+        '<div class="res-adv">' + detail + '</div></div>' + fireGuideHtml(bs));
       chips([
         { label: '换个墙面试试', fn: () => send('在' + room.num + '换个墙开个门') },
         { label: '门开窄一点', fn: () => send('在' + room.num + '开个0.9米的门') },
@@ -3189,7 +3877,7 @@
     if (!window.BIM.elec || !wall) return;
     const E = window.BIM.elec;
     const inWall = (E.conduitsOf({ wall: wall.id }) || []);
-    S.showConduits(true);
+    S.showConduits(true); showMepLayerBar(true, 'all');
     S.setXray(false);
     /* 只留当前楼层：别层的墙和管会把这一层糊住（用户原话"打通房间的视角需要只显示当前楼层"） */
     S.isolateFloor && S.isolateFloor(wall.floor);
@@ -3379,10 +4067,11 @@
       if (dec.hits && dec.hits.length) showHoleConflict(wall, dec.hits, dec.plans);
       const bs = (dec.blocks && dec.blocks.length) ? dec.blocks : [{ t: dec.why || '这个位置开不了' }];
       const detail = bs.map(b => '<s>·</s> ' + b.t).join('<br>');
-      ai(room.num + ' ' + N.SIDE_CN[side] + '墙这个位置开不了 ' + w.toFixed(2) + '×' + h.toFixed(2) +
+      const isFireW = bs.some(b => b.k === 'fire');
+      ai(room.num + ' ' + N.SIDE_CN[side] + '墙不允许开 ' + w.toFixed(2) + '×' + h.toFixed(2) +
         ' 米的窗：' + bs[0].t + ((dec.hits && dec.hits.length) ? '，墙里的线管也绕不过去' : ''),
-        '<div class="res bad"><div class="res-top"><span class="k">不建议开</span><span class="tag">有冲突</span></div>' +
-        '<div class="res-adv">' + detail + '</div></div>');
+        '<div class="res bad"><div class="res-top"><span class="k">' + (isFireW ? '规范不允许' : '不允许开') + '</span><span class="tag">' + (isFireW ? '规范拦截' : '有冲突') + '</span></div>' +
+        '<div class="res-adv">' + detail + '</div></div>' + fireGuideHtml(bs));
       chips([
         { label: '换一面墙', fn: () => send('在' + room.num + '的另一面墙开个窗') },
         { label: '开小一点', fn: () => send('在' + room.num + '开个1.0米的窗') },
@@ -3507,6 +4196,68 @@
       ai('要把哪一间打通？说个房间号，比如「3 楼 306」，或者告诉我打通到哪一间。');
       return false;
     }
+    // ★ 几何邻接校验：判定两间房是否真正共边相邻（避免拿同一条长走廊隔墙误判成两间不相邻房间的共用墙）
+    const roomsTouchEdge = (a, b) => {
+      if (!a || !b || a.floor !== b.floor || a.id === b.id) return null;
+      const ovY = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+      const ovX = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+      if (ovY >= 0.8 && (Math.abs(a.x1 - b.x0) < 0.35 || Math.abs(b.x1 - a.x0) < 0.35)) {
+        const xLine = Math.abs(a.x1 - b.x0) < 0.35 ? (a.x1 + b.x0) / 2 : (b.x1 + a.x0) / 2;
+        return { axis: 'x', coord: xLine, lo: Math.max(a.y0, b.y0), hi: Math.min(a.y1, b.y1) };
+      }
+      if (ovX >= 0.8 && (Math.abs(a.y1 - b.y0) < 0.35 || Math.abs(b.y1 - a.y0) < 0.35)) {
+        const yLine = Math.abs(a.y1 - b.y0) < 0.35 ? (a.y1 + b.y0) / 2 : (b.y1 + a.y0) / 2;
+        return { axis: 'y', coord: yLine, lo: Math.max(a.x0, b.x0), hi: Math.min(a.x1, b.x1) };
+      }
+      return null;
+    };
+    const wallOnEdge = (wl, edge) => {
+      if (!wl || !edge || !wl.p1 || !wl.p2) return false;
+      if (edge.axis === 'x') {
+        return Math.abs(wl.p1[0] - edge.coord) < 0.35 && Math.abs(wl.p2[0] - edge.coord) < 0.35
+          && Math.min(wl.p1[1], wl.p2[1]) < edge.hi - 0.3 && Math.max(wl.p1[1], wl.p2[1]) > edge.lo + 0.3;
+      }
+      return Math.abs(wl.p1[1] - edge.coord) < 0.35 && Math.abs(wl.p2[1] - edge.coord) < 0.35
+        && Math.min(wl.p1[0], wl.p2[0]) < edge.hi - 0.3 && Math.max(wl.p1[0], wl.p2[0]) > edge.lo + 0.3;
+    };
+
+    const explicitToRm = step.to ? A.roomByNum(step.to, step.floor || room.floor) : null;
+    let sharedEdge = null;
+    if (step.to) {
+      if (!explicitToRm) {
+        ai('楼里没有 ' + step.to + ' 室，没法与 ' + room.num + ' 室打通，请确认目标房间号。');
+        return false;
+      }
+      if (explicitToRm.id === room.id) {
+        ai('不能把 ' + room.num + ' 室和它自己打通，请指定另外一间相邻房间。');
+        return false;
+      }
+      if (explicitToRm.floor !== room.floor) {
+        ai(room.num + ' 室在 ' + room.floor + ' 楼，' + explicitToRm.num + ' 室在 ' + explicitToRm.floor + ' 楼，不在同一楼层，无法拆墙打通。',
+          '<div class="res bad"><div class="res-top"><span class="k">无法打通</span><span class="tag">不在同层</span></div>' +
+          '<div class="res-adv"><s>·</s> 水平拆墙打通仅支持同一楼层且共墙相邻的两个房间</div></div>');
+        return false;
+      }
+      sharedEdge = roomsTouchEdge(room, explicitToRm);
+      if (!sharedEdge) {
+        const adj = (M.rooms || []).filter(r => r.floor === room.floor && r.zone !== 'corr' && r.zone !== 'core' && !/楼梯|电梯|管井|强电|弱电/.test(r.use || '') && !!roomsTouchEdge(room, r));
+        focusSoft(room);
+        S.highlightRooms && S.highlightRooms([room, explicitToRm], 0xdd9a2c);
+        const adjTxt = adj.length ? ('与 ' + room.num + ' 室真正相邻的房间有：' + adj.map(r => r.num + ' 室').join('、') + '。') : '';
+        ai(room.num + ' 室与 ' + explicitToRm.num + ' 室并不相邻（没有共用隔墙），无法直接打通。' + adjTxt,
+          '<div class="res bad"><div class="res-top"><span class="k">无法打通</span><span class="tag">两间房不相邻</span></div>' +
+          '<div class="res-adv"><s>·</s> ' + room.num + ' 室与 ' + explicitToRm.num + ' 室之间没有共用内隔墙' +
+          (adjTxt ? '<br><s>·</s> ' + adjTxt : '') + '</div></div>');
+        if (adj.length) {
+          chips(adj.slice(0, 3).map(r => ({
+            label: '改为打通 ' + room.num + ' 和 ' + r.num,
+            fn: () => send('把' + room.num + '和' + r.num + '打通')
+          })));
+        }
+        lastData = { passage: 'not_adjacent', room: room.num, to: explicitToRm.num, adjacent: adj.map(r => r.num) };
+        return false;
+      }
+    }
     const pick = pickPassageSide(room, {
       side: step.side || (step.sideRel ? viewSide(step.sideRel) : null),
       to: step.to, floor: step.floor
@@ -3548,14 +4299,32 @@
       return { w: ww, h: hh, at: aa };
     }
 
+    // ★ 若用户明确指定了打通到隔壁房间 step.to（如 409 和 408），严格只取两间房共用边界上的隔墙，绝不退回拆其它无关墙体
+    const sharedWalls = (explicitToRm && sharedEdge)
+      ? (M.walls || []).filter(x => x.floor === room.floor && x.kind !== 'ext' && wallOnEdge(x, sharedEdge))
+      : [];
+    const candWallEntries = [];
+    sharedWalls.forEach(wl => {
+      const sd = ['south', 'north', 'east', 'west'].find(k => (room.sides || {})[k] === wl.id) || pick || 'west';
+      candWallEntries.push({ sd: sd, wl: wl, forceTo: explicitToRm });
+    });
+    if (!explicitToRm) {
+      candSides.forEach(sd => {
+        const wl = M.walls.find(x => x.id === (room.sides || {})[sd]);
+        if (wl && !candWallEntries.some(e => e.wl.id === wl.id)) {
+          candWallEntries.push({ sd: sd, wl: wl, forceTo: null });
+        }
+      });
+    }
+
     const tried = [];
     let best = null;
-    for (let i = 0; i < candSides.length; i++) {
-      const sd = candSides[i];
-      const wl = M.walls.find(x => x.id === (room.sides || {})[sd]);
+    for (let i = 0; i < candWallEntries.length; i++) {
+      const sd = candWallEntries[i].sd;
+      const wl = candWallEntries[i].wl;
       if (!wl) continue;
       const g = passageGeom(wl);
-      const r2 = neighbourOf(room, wl);
+      const r2 = candWallEntries[i].forceTo || neighbourOf(room, wl);
       if (wl.kind === 'ext') {
         tried.push({ side: sd, wall: wl, room2: r2, geo: g, ext: true, blocks: [{ t: '外墙兼承重墙，拆了整栋楼的传力路径就变了' }] });
         continue;
@@ -3606,12 +4375,13 @@
         return false;
       }
       const why = bs.map(b => b.t).filter((v, i, a) => a.indexOf(v) === i);
-      ai(room.num + ' ' + N.SIDE_CN[(f && f.side) || pick] + '墙' + (whole ? '拆不了' : '这个位置打不通') + '：' + why[0] +
-        (others.length ? '。这间房另外 ' + others.length + ' 面内隔墙我也试过了，同样过不去' : '') +
-        (why.length > 1 ? '（另外：' + why.slice(1, 3).join('；') + '）' : ''),
-        '<div class="res bad"><div class="res-top"><span class="k">不建议开</span><span class="tag">有冲突</span></div>' +
+      const isFireP = bs.some(b => b.k === 'fire');
+      ai(room.num + ' ' + N.SIDE_CN[(f && f.side) || pick] + '墙' + (whole ? '不允许拆除' : '不允许打通') + '：' + why[0] +
+        (others.length ? '。这间房另外 ' + others.length + ' 面内隔墙也已同步校核，均不满足条件' : '') +
+        (why.length > 1 && isPro() ? '（另外：' + why.slice(1, 3).join('；') + '）' : ''),
+        '<div class="res bad"><div class="res-top"><span class="k">' + (isFireP ? '规范不允许' : '不允许拆') + '</span><span class="tag">' + (isFireP ? '规范拦截' : '有冲突') + '</span></div>' +
         '<div class="res-adv">' + why.map(t => '<s>·</s> ' + t).join('<br>') +
-        (others.length ? '<br><s>·</s> 另外 ' + others.length + ' 面内隔墙也都试过了' : '') + '</div></div>');
+        (others.length ? '<br><s>·</s> 另外 ' + others.length + ' 面内隔墙也都试过了' : '') + '</div></div>' + fireGuideHtml(bs));
       chips([
         { label: '窄一点试试', fn: () => send('在' + room.num + '打个1.2米的洞') },
         { label: '矮一点试试', fn: () => send('在' + room.num + '打个2.0米高的洞') },
@@ -3650,11 +4420,23 @@
     const p = S.addPassage(wall, dec.at, w, h, {
       to: room2 ? room2.id : null, from: room.id, demolish: whole
     });
+    // 若两间房之间存在共面重叠的双段隔墙（如 408/409 的 W-4F-165 与 W-4F-166），一并拆除并保留半透明虚影，彻底避免残留实心墙穿模
+    const extraPassages = [];
+    if (whole && room2) {
+      sharedWalls.filter(sw => sw.id !== wall.id).forEach(sw => {
+        const sp2 = roomSpanOnWall(sw, room);
+        const w2 = Math.max(0.8, sp2.hi - sp2.lo);
+        const at2 = (sp2.lo + sp2.hi) / 2;
+        const ep = S.addPassage(sw, at2, w2, sw.h, { to: room2.id, from: room.id, demolish: true });
+        if (ep) extraPassages.push({ p: ep, wall: sw });
+      });
+    }
     focusSoft(room);
     const sp = doorSpot(wall, dec.at);
     if (!S.inView(wall.floor, sp.x - 2, sp.y - 2, sp.x + 2, sp.y + 2)) S.focusDoor(wall, dec.at, room);
     pushUndo('把刚打穿的洞补回去', () => {
       S.removePassage(p);
+      extraPassages.forEach(x => S.removePassage(x.p));
       S.markDoorSpotClear && S.markDoorSpotClear();
       /* 拆墙时一起摘掉的门窗，撤销时装回去 */
       eaten.forEach(e => {
@@ -3676,6 +4458,7 @@
     previewPassage(wall, whole ? [] : (dec.hits || []),
       Math.max((dec.hits || []).length, whole ? preWallConduits.length : 0),
       whole ? preWallConduits : (dec.hits || []));
+    extraPassages.forEach(x => { if (S.ghostWall) S.ghostWall(x.wall, true); });
     (dec.reroutes || []).forEach(pl => { if (pl && pl.ok) S.showReroute(pl, 0x17a673); });
 
     /* 回复里要把"连通到哪、留了多少过梁、线管怎么处理、还要补什么"一次说清 */
@@ -3696,7 +4479,7 @@
       (dec.hits || []).map(c => '<s>·</s> ' + (window.BIM.elec ? window.BIM.elec.KIND_CN[c.kind] : '') +
         '线管 ' + c.circuit + ' 随墙作废，需从吊顶重新敷设').join('<br>') + '</div>'
       : '';
-    const card =
+    const pCard =
       '<div class="res ' + (dec.needReroute || dec.moved ? 'warn' : 'ok') + '">' +
       '<div class="res-top"><span class="k">' + (whole ? '可以拆' : '可以开') + '</span><span class="tag">' +
       (dec.needReroute ? '已改线' : (dec.moved ? '已挪位' : '无碰撞')) + '</span></div>' +
@@ -3723,12 +4506,44 @@
       ? ('这段墙 ' + w.toFixed(2) + ' 米长、' + h.toFixed(2) +
         ' 米高全部拆到梁底，两端落到墙端/柱边，不留过梁也不留墙垛')
       : ('洞口 ' + w.toFixed(2) + '×' + h.toFixed(2) + ' 米，上面留了 ' + above.toFixed(2) + ' 米过梁');
+    // ★ 打通后立即按合并大板重新计算板上已有设备的安全系数，绝不漏算
+    const spMerged = spaceOf(room).space;
+    const eqsOnPlate = othersIn(spMerged);
+    let rMerged = null, targetEq = null;
+    if (eqsOnPlate.length) {
+      targetEq = (ST.sel && eqsOnPlate.indexOf(ST.sel) >= 0) ? ST.sel : eqsOnPlate[eqsOnPlate.length - 1];
+      const eqRm = M.rooms.find(r => r.id === targetEq.room) || room;
+      rMerged = C.check({
+        room: eqRm, equip: targetEq, cx: targetEq.x, cy: targetEq.y,
+        others: eqsOnPlate.filter(e => e !== targetEq)
+      });
+      ST.last = rMerged; ST.sel = targetEq;
+      window.BIM.agent.mem.lastResult = rMerged;
+      window.BIM.agent.mem.lastPlaced = targetEq;
+    }
+    const recalcTxt = (rMerged && targetEq)
+      ? (' 已按打通后的联通大板（' + rMerged.lx.toFixed(2) + '×' + rMerged.ly.toFixed(2) + ' m）重新校核「' + targetEq.name + '」：安全系数 K=' + C.fmt(rMerged.K) + '（' + rMerged.v.word + '）。')
+      : '';
+    const recalcHtml = rMerged ? ('<div style="margin-top:8px">' + card(rMerged) + '</div>') : '';
+
     ai(room.num + ' ' + N.SIDE_CN[side] + '墙' + title + '：' + wholeTxt + toTxt +
       (eatenTxt ? '，' + eatenTxt : '') +
       (dec.moved ? '，' + dec.moveNote : '') +
       (dec.needReroute ? '，墙里的 ' + dec.hits.length + ' 根线管已经改道（' + dec.rerouteNote + '）' : '') +
       (scrap ? '，墙里的 ' + (dec.hits || []).length + ' 根线管随墙一起作废，得从吊顶或相邻墙重新敷设' : '') +
-      '。' + (movedWallTxt ? movedWallTxt + '。' : '') + (dec.chk.warns[0] || ''), card);
+      '。' + (movedWallTxt ? movedWallTxt + '。' : '') + (dec.chk.warns[0] || '') + recalcTxt, pCard + recalcHtml);
+    if (rMerged) {
+      const pcs = [];
+      if (rMerged.K < 1.3 && targetEq) {
+        pcs.push({ label: '查看哪间能放', fn: () => showFeasibleRooms(targetEq, room) });
+        roomsFittingAll(targetEq, room && room.id).slice(0, 2).forEach(x => {
+          pcs.push({ label: '改放到 ' + x.room.num + ' 室（K=' + C.fmt(x.chk.K) + '）', fn: () => send('把刚才那台' + targetEq.name + '搬到' + x.room.num + '室正中间') });
+        });
+      }
+      pcs.push({ label: '看打通后计算书', fn: () => openCalc() });
+      pcs.push({ label: '重新计算安全系数', fn: () => stepRecalc({}) });
+      chips(pcs);
+    }
 
     lastData = {
       passage: p.name, room: room.num, side: side, width: +w.toFixed(2), height: +h.toFixed(2),
@@ -3800,7 +4615,7 @@
         '<span class="tag">' + (pmain ? '合闸' : '断开') + '</span></div>' +
         '<div class="res-grid">' + swRow + '</div>' +
         '<div class="res-adv" style="border-top:1px solid #eef1f5">' +
-        '<s>·</s> 最左一只总开关管整层六路；右边 1~6 号手柄各管自己那一路' +
+        '<s>·</s> 最左一只总开关管整层九路；右边 1~9 号手柄各管自己那一路' +
         '<br><s>·</s> 总开关断 = 六路一起停；分路断 = 只停那一类' +
         '</div></div>');
       chips([
@@ -3833,29 +4648,60 @@
       /* 每路在这间房里管什么，一起说清楚——不然"有几路电"答完也没用 */
       const perRoom = c => cnOf(c) +
         (!liveOf(c) ? (ownOff(c) ? '（这一路已断开，现在不能用）' : '（手柄没动，但总开关断了，现在没电）') : '');
-      ai(room.num + ' 由 ' + cs.length + ' 路电供：' +
-        cs.map(c => c.name + '（' + c.id + '，' + (liveOf(c) ? '正常' : (ownOff(c) ? '已断开' : '无电')) + '）').join('、') +
-        '。' + cs.map(perRoom).join('、') + '。' +
-        (dead.length ? '现在 ' + dead.length + ' 路没电，这间房的' +
-          dead.map(cnOf).join('/') + '是停的。'
-          : '六路都通，照明、插座、动力都正常。') +
-        (hostMain ? '' : '注意：' + room.floor + ' 楼配电箱的总开关是断的，六路是一起失电的，' +
-          '不是单独哪一路出问题，合上总开关才整层恢复。') +
-        '要断哪一路，说"把 ' + room.num + ' 的照明断电"。',
-        '<div class="res ok"><div class="res-top"><span class="k">' + room.num + '</span><span class="tag">' + cs.length + ' 路</span></div>' +
-        '<div class="res-grid">' + cs.map(c => '<div><i>' + cnOf(c) + ' ' + c.id + '</i><b>' +
-          (liveOf(c) ? '通电' : (ownOff(c) ? '断开' : '无电')) + '</b></div>').join('') + '</div>' +
-        '<div class="res-adv" style="border-top:1px solid #eef1f5">' +
-        '<s>·</s> 每路管一类用电：照明是灯、插座是墙面取电、动力是空调和大设备，断一路只停那一类' +
-        (dead.length ? '<br><s>·</s> 当前停用：' + dead.map(cnOf).join('、') : '') +
-        (hostMain ? '' : '<br><s>·</s> 根子在总开关：' + room.floor + 'F 配电箱最左边那只手柄现在是断的') +
-        '</div></div>');
+      if (!isPro()) {
+        ai(room.num + ' 室' + (dead.length ? '停电 ' + dead.length + ' 路（' + dead.map(cnOf).join('/') + '）。' : '供电正常（' + cs.map(cnOf).join('/') + '）。'));
+      } else {
+        ai(room.num + ' 由 ' + cs.length + ' 路电供：' +
+          cs.map(c => c.name + '（' + c.id + '，' + (liveOf(c) ? '正常' : (ownOff(c) ? '已断开' : '无电')) + '）').join('、') +
+          '。' + cs.map(perRoom).join('、') + '。' +
+          (dead.length ? '现在 ' + dead.length + ' 路没电，这间房的' +
+            dead.map(cnOf).join('/') + '是停的。'
+            : '六路都通，照明、插座、动力都正常。') +
+          (hostMain ? '' : '注意：' + room.floor + ' 楼配电箱的总开关是断的，六路是一起失电的，' +
+            '不是单独哪一路出问题，合上总开关才整层恢复。') +
+          '要断哪一路，说"把 ' + room.num + ' 的照明断电"。',
+          '<div class="res ok"><div class="res-top"><span class="k">' + room.num + '</span><span class="tag">' + cs.length + ' 路</span></div>' +
+          '<div class="res-grid">' + cs.map(c => '<div><i>' + cnOf(c) + ' ' + c.id + '</i><b>' +
+            (liveOf(c) ? '通电' : (ownOff(c) ? '断开' : '无电')) + '</b></div>').join('') + '</div>' +
+          '<div class="res-adv" style="border-top:1px solid #eef1f5">' +
+          '<s>·</s> 每路管一类用电：照明是灯、插座是墙面取电、动力是空调和大设备，断一路只停那一类' +
+          (dead.length ? '<br><s>·</s> 当前停用：' + dead.map(cnOf).join('、') : '') +
+          (hostMain ? '' : '<br><s>·</s> 根子在总开关：' + room.floor + 'F 配电箱最左边那只手柄现在是断的') +
+          '</div></div>');
+      }
       lastData = { room: room.num, circuits: cs.map(circuitSummary), lost: pw.lost, still: pw.still };
       return true;
     }
 
     const list = E.list(floor);
     if (!list.length) { ai(floor + ' 楼没有分路数据。'); return false; }
+
+    // 若用户问的是具体某一路的影响（如「关掉5楼第二个回路影响哪些房间」），直接聚焦该回路、地板发光高亮全部受影响房间并给出清晰清单！
+    const rawQ = String(step.text || ST.lastUserText || '');
+    const specCirc = (step.circuit || step.circuitNo || step.circuitSub || /第\s*[一二三四五六七八九1-9]|回(?:路)?\s*[一二三四五六七八九1-9]/.test(rawQ))
+      ? resolveCircuit(step, floor, null, rawQ) : null;
+    if (specCirc) {
+      const impRooms = E.circuitRooms(specCirc.id) || [];
+      const rNums = impRooms.map(r => r.num);
+      S.setFocus(specCirc.floor, false);
+      S.circuitView(specCirc, impRooms);
+      if (impRooms.length) S.highlightRooms(impRooms, 0x00e5a0);
+      if (!isPro()) {
+        ai(specCirc.floor + 'F 第' + (specCirc.no || 1) + '回路（' + specCirc.kind_cn + '）影响 ' + impRooms.length + ' 间：' + rNums.join('、') + '（地板已高亮）。');
+      } else {
+        ai(specCirc.floor + 'F 第' + (specCirc.no || 1) + '回路（' + specCirc.kind_cn + '，' + specCirc.id + '）共带 ' + impRooms.length + ' 间房，已在 3D 地板高亮并展示回路走向。',
+          '<div class="res ok"><div class="res-top"><span class="k">' + specCirc.floor + 'F 第' + (specCirc.no || 1) + '回路</span><span class="kl">' + specCirc.kind_cn + '</span><span class="tag">' + impRooms.length + ' 间房</span></div>' +
+          '<div class="res-adv"><s>·</s> <b>校验逻辑</b>：按配电箱 ' + specCirc.panel + ' 分路拓扑追踪全部下游房间。<br>' +
+          '<s>·</s> <b>影响房间</b>：' + impRooms.map(r => r.num + ' ' + (r.use || '')).join('、') + '</div></div>');
+      }
+      chips([
+        { label: '断掉这一路', fn: () => stepToggleCircuit({ floor: specCirc.floor, circuit: specCirc.id, power: 'off', action: 'off', text: '断掉' + specCirc.label }) },
+        { label: '查看回路走向', fn: () => showCircuitImpact(specCirc.id) }
+      ]);
+      lastData = { circuit: specCirc.id, floor: specCirc.floor, rooms: rNums };
+      return true;
+    }
+
     S.circuitView(null, []);
     S.setFocus(floor, false);
     /* 说清这一层的电是怎么进来的，别只丢一串分路编号：
@@ -3875,11 +4721,11 @@
           '说"把 ' + floor + ' 楼总开关合上"可以一次全恢复。') +
       '要断哪一路，说"把 ' + floor + ' 楼第 1 回路断电"。',
       '<div class="res ok"><div class="res-top"><span class="k">' + floor + 'F 配电</span><span class="tag">' + list.length + ' 路</span></div>' +
-      '<div class="res-grid">' + list.map(c => '<div><i>第' + (c.no || 1) + '回路 ' + c.kind_cn + '</i><b>' +
+      '<div class="res-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">' + list.map(c => '<div><i>第' + (c.no || 1) + '路 ' + c.kind_cn + '</i><b>' +
         (c.on ? c.room_nums.length + ' 间' : (c.switch_on === false ? '已断开' : '总开关断')) + '</b></div>').join('') + '</div>' +
       '<div class="res-adv" style="border-top:1px solid #eef1f5">' +
-      '<s>·</s> 总开关（最左一只）管整层六路；右边 1~6 号手柄各管自己那一路' +
-      '<br><s>·</s> 总开关断开时六个分路手柄不会动，只是失电 —— 屏幕上手柄仍朝上、灯变暗' +
+      '<s>·</s> 总开关（最左一只）管整层九路；右边 1~9 号手柄各管自己那一路' +
+      '<br><s>·</s> 总开关断开时九个分路手柄不会动，只是失电 —— 屏幕上手柄仍朝上、灯变暗' +
       '<br><s>·</s> 主干立管（竖井）→ ' + pid + ' → 走廊干线 → 房间支线' +
       '<br><s>·</s> 干线在吊顶里分层走桥架，比房间支线粗；开关房门碰不到它</div></div>');
     lastData = { floor: floor, circuits: list };
@@ -3896,9 +4742,9 @@
     if (step.circuit) circ = E.circuit(step.circuit) || E.circuit(String(step.circuit).toUpperCase());
     if (!circ && step.circuitNo) circ = E.circuitByNo(floor, step.circuitNo);
     if (!circ) {
-      const m = txt.match(/第\s*([一二三四五六1-6])\s*回/)
-        || txt.match(/回(?:路)?\s*([一二三四五六1-6])(?!\d)/)
-        || txt.match(/第\s*([一二三四五六1-6])\s*(?:个|只|路|号)?\s*(?:空开|空气开关|电闸|闸刀|断路|开关)/);
+      const m = txt.match(/第\s*([一二三四五六七八九1-9])\s*(?:个|路|号)?\s*回/)
+        || txt.match(/回(?:路)?\s*([一二三四五六七八九1-9])(?!\d)/)
+        || txt.match(/第\s*([一二三四五六七八九1-9])\s*(?:个|只|路|号)?\s*(?:空开|空气开关|电闸|闸刀|断路|开关)/);
       if (m) {
         const no = N.CN_NUM ? N.CN_NUM[m[1]] : ({ 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 }[m[1]] || +m[1]);
         if (no) circ = E.circuitByNo(floor, no);
@@ -3946,6 +4792,33 @@
         && /总开关|总闸|总断路|总电源|进线开关|进线断路|整层断电|整层停|全层断电|这一层全停|一层全停/.test(txt));
     if (isMain) return await stepMainSwitch(step, floor);
 
+    // 若用户只说了「关闭照明/插座/动力」且未指定哪一路或具体房间，提供本层 3 个管理分支供用户选择！
+    const wantKind = step.kind || (/照明|灯/.test(txt) ? 'light' : (/插座/.test(txt) ? 'socket' : (/动力|空调电/.test(txt) ? 'power' : null)));
+    const hasExplicitBranch = !!(step.circuit || step.circuitNo || step.circuitSub || step.room || /[1-9一二三]\s*号|第\s*[1-9一二三]|南侧|北侧|东翼|主机|机房/.test(txt));
+    if (wantKind && !hasExplicitBranch && E.list) {
+      const cands = E.list(floor).filter(c => c.kind === wantKind);
+      if (cands.length >= 2) {
+        const kCn = { light: '照明', socket: '插座', power: '动力' }[wantKind] || '回路';
+        const actTxt = wantOff ? '关闭' : '打开';
+        if (A && A.mem) A.mem.clarify = { intent: 'circuit_branch', floor: floor, kind: wantKind, wantOff: wantOff };
+        ai(floor + 'F ' + kCn + '共有 ' + cands.length + ' 个管理分支，请选择要' + actTxt + '哪一路：');
+        const cs = cands.map(c => ({
+          label: c.kind_cn + '（' + (c.room_nums ? c.room_nums.length : 0) + '间）',
+          fn: () => stepToggleCircuit({ floor: floor, circuit: c.id, power: wantOff ? 'off' : 'on', action: wantOff ? 'off' : 'on', text: actTxt + c.kind_cn })
+        }));
+        cs.push({
+          label: '全部 ' + cands.length + ' 路' + kCn,
+          fn: async () => {
+            for (let i = 0; i < cands.length; i++) {
+              await stepToggleCircuit({ floor: floor, circuit: cands[i].id, power: wantOff ? 'off' : 'on', action: wantOff ? 'off' : 'on', text: actTxt + cands[i].kind_cn });
+            }
+          }
+        });
+        chips(cs);
+        return true;
+      }
+    }
+
     /* 找路：给了 id 用 id；说了"第几回路"按编号找；否则按房间 + 类型匹配。
        现场是按编号叫的（"2 楼第一个回路"），不是按 L2A 叫的。 */
     const circ = resolveCircuit(step, floor, room, txt);
@@ -3966,22 +4839,21 @@
     /* ── ① 先聚焦到这一层的配电箱，② 再把箱子重画一遍让那一路的手柄落下来 ──
        用户要的是"先看到箱子、看到开关被拉下来"，再谈影响了哪几间房。
        顺序不能反：refreshPanels 必须在 toggle 之后，几何是按当前状态烘的。 */
-    const panel = S.focusPanel(circ.floor);
+    const panel = E.panelOf(circ.floor);
     S.refreshPanels(circ.floor);
-    /* 图纸上这一路也一起标出来：先只留**本层**的管子（别的楼层全收起来，
-       一层六路已经够密了，再叠上另外四层根本看不清），
-       再让电从这只空开出发、沿走廊、下引、进房间跑一遍。 */
+    /* 直接切到整层整体视角并标注配电间位置（不再贴脸看配电箱），受影响房间与流光一目了然 */
     S.showConduits(true);
-    /* 只留本层：别的楼层整块不画。以前只是压暗成虚影，用户看到的仍然是
-       "别的楼层的管线还在"，分不清哪根管是本层的 —— 看回路的时候必须干净。 */
+    S.setFocus(circ.floor, true);
     S.isolateFloor && S.isolateFloor(circ.floor);
+    if (S.annotateElecRoom) S.annotateElecRoom(circ.floor);
     const floorCond = E.conduitsOf({ floor: circ.floor });
-    /* 管径、接头都跟"看所有分路"时一模一样（grow 1 + 带接头）——
-       以前这里 grow:1.6 把管子放粗、还不画接头，同一根管在两个视图里粗细不同。 */
     if (floorCond.length) S.isolateConduits(floorCond, { grow: 1, joints: true });
     const fluxList = E.conduitsOf({ circuit: circ.id }).concat(
       floorCond.filter(c => c.layer === 'trunk' || c.layer === 'feed'));
+    // 仅受影响的这一路保持高亮+流光，其余强电分路及水/暖/气/弱电全部半透明压低至 14%
+    S.focusMepSystem && S.focusMepSystem('elec', [circ.id]);
     S.flux(fluxList, { floor: circ.floor });
+    if (rooms && rooms.length && S.highlightRooms) S.highlightRooms(rooms, nowOn ? 0x10a394 : 0xe5534b);
     S.syncCircuitPower();
 
     /* 影响面按"功能"算：一层只有一条照明、一条插座、一条动力，
@@ -4033,17 +4905,22 @@
       '<br><s>·</s> 点下面的「查看回路影响」可以只看这一条路走到哪几间房</div>' +
       '<div class="res-grid" style="border-top:1px solid #eef1f5">' + swRow + '</div></div>';
 
-    ai(circ.name + '（' + circ.id + '）' + (nowOn ? ' 合上了：' : ' 断了：') +
-      '这条分路带 ' + imp.count + ' 间房（' + short(implicitRoomNums(rooms)) + '）' +
-      (nowOn ? '，现在全部恢复。'
-        : '，' + LOSS.gone + '；' + LOSS.keep + '。') +
-      '镜头已经站到 ' + (panel ? panel.name : circ.panel) + ' 前面，箱子上第 ' + (circ.no || 1) +
-      ' 个手柄已经' + (nowOn ? '合上' : '落到断开位') + '。' +
-      (!pmain
-        ? ' 注意：' + circ.floor + 'F 的总开关现在是断的，' +
-          (nowOn ? '光合这一路不会来电，得先合总开关。' : '这一路本来就无电，拉它不会带来任何变化；要先合总开关，才谈得上断哪一路。')
-        : ''),
-      card);
+    if (!isPro()) {
+      const rNums = rooms.map(r => r.num).join('、');
+      ai((circ.label || (circ.floor + 'F ' + circ.name)) + (nowOn ? '已合闸' : '已断电') + '，影响 ' + rooms.length + ' 间：' + rNums + '。');
+    } else {
+      ai(circ.name + '（' + circ.id + '）' + (nowOn ? ' 合上了：' : ' 断了：') +
+        '这条分路带 ' + imp.count + ' 间房（' + short(implicitRoomNums(rooms)) + '）' +
+        (nowOn ? '，现在全部恢复。'
+          : '，' + LOSS.gone + '；' + LOSS.keep + '。') +
+        '镜头已经站到 ' + (panel ? panel.name : circ.panel) + ' 前面，箱子上第 ' + (circ.no || 1) +
+        ' 个手柄已经' + (nowOn ? '合上' : '落到断开位') + '。' +
+        (!pmain
+          ? ' 注意：' + circ.floor + 'F 的总开关现在是断的，' +
+            (nowOn ? '光合这一路不会来电，得先合总开关。' : '这一路本来就无电，拉它不会带来任何变化；要先合总开关，才谈得上断哪一路。')
+          : ''),
+        card);
+    }
 
     chips([
       { label: '查看回路影响', fn: () => showCircuitImpact(circ.id) },
@@ -4085,16 +4962,16 @@
 
     const imp = E.panelImpact(floor) || { rooms: [], count: 0, circuits: [] };
     /* 先聚焦到这只箱子，再重画：几何是按状态烘出来的，顺序反了手柄还是旧的 */
-    S.focusPanel(floor);
     S.refreshPanels(floor);
     S.showConduits(true);
-    S.isolateFloor && S.isolateFloor(floor);      // 只留本层，别层的管/墙/板一并不画
-    /* 总开关动的是整层，只留本层的管子；六路全部参与流动，
-       一眼看出"这一闸管的就是这一层的这六条路"。 */
+    S.setFocus(floor, true);
+    S.isolateFloor && S.isolateFloor(floor);
+    if (S.annotateElecRoom) S.annotateElecRoom(floor);
     const floorAll = E.conduitsOf({ floor: floor });
-    /* 同上：管径与接头跟"看所有分路"保持一致 */
     if (floorAll.length) S.isolateConduits(floorAll, { grow: 1, joints: true });
+    S.focusMepSystem && S.focusMepSystem('elec', []);
     S.flux(floorAll, { floor: floor });
+    if (imp.rooms && imp.rooms.length && S.highlightRooms) S.highlightRooms(imp.rooms, nowOn ? 0x10a394 : 0xe5534b);
     S.syncCircuitPower();
 
     const list = E.list(floor) || [];
@@ -4222,11 +5099,15 @@
         : '<br><s>·</s> 这一路自己的手柄是落下的，其它两路不受影响')) +
       '</div></div>';
 
-    ai((circ.label || circ.name) + ' 的完整路由已单独显示：' + circ.floor + 'F 竖井主干这一段 → 层进线 → ' +
-      circ.panel + ' → 走廊干线 → ' + (cnt('drop') ? '墙内下引 → ' : '') + '各房间支线，' +
-      '一共照亮 ' + rooms.length + ' 间房' +
-      (live ? '。' : (ownOn ? '（这一路手柄是合的，但 ' + circ.floor + 'F 总开关断着，所以没电）。' : '（这一路手柄已拉下，断电状态）。')),
-      card);
+    if (!isPro()) {
+      ai((circ.label || circ.name) + stateTxt + '，影响 ' + rooms.length + ' 间：' + nums.join('、') + '。');
+    } else {
+      ai((circ.label || circ.name) + ' 的完整路由已单独显示：' + circ.floor + 'F 竖井主干这一段 → 层进线 → ' +
+        circ.panel + ' → 走廊干线 → ' + (cnt('drop') ? '墙内下引 → ' : '') + '各房间支线，' +
+        '一共影响 ' + rooms.length + ' 间房' +
+        (live ? '。' : (ownOn ? '（这一路手柄是合的，但 ' + circ.floor + 'F 总开关断着，所以没电）。' : '（这一路手柄已拉下，断电状态）。')),
+        card);
+    }
 
     lastData = {
       circuit: circ.id, no: circ.no, label: circ.label,
@@ -4275,8 +5156,12 @@
   async function stepShowConduits(step) {
     const sc = step.scope || 'floor';
     if (sc === 'off') {
+      S.focusMepSystem && S.focusMepSystem(null, []);
+      S.setConduitKindFilter && S.setConduitKindFilter(null);
       S.showConduits(false);
-      ai('管线收起来了。', null, false);
+      S.setXray(false);
+      showMepLayerBar(false);
+      ai('管线已收起，墙体已恢复实心显示。', null, false);
       return true;
     }
     if (sc === 'all') {
@@ -4285,7 +5170,7 @@
       S.setFocus(0);
       S.showConduits(true);
       finishMode(); paintFloors();
-      ai('显示全部楼层的管线：整栋楼压到 20% 半透明做背景，六路分路的管子都在上面跑。', null, false);
+      showMepLayerBar(true, 'all'); ai('显示全部楼层的管线：整栋楼压到 20% 半透明做背景，六路分路的管子都在上面跑。', null, false);
       return true;
     }
     const lv = Math.max(1, Math.min(6, +(step.floor || S.focus || 1)));
@@ -4669,14 +5554,31 @@
     }
     if (!chk.pass) {
       S.highlightWall(wall, 0xdd534f);
-      const bs = (chk.blocks || []).slice(0, 3).map(b => b.t).join('；') || '这个尺寸开不了';
-      ai(nw.toFixed(2) + '×' + nh.toFixed(2) + ' 米的窗开不了：' + bs + '。',
-        '<div class="res bad"><div class="res-top"><span class="k">开不了</span><span class="tag">有冲突</span></div>' +
-        '<div class="res-adv">' + ((chk.blocks || []).map(b => '<s>·</s> ' + b.t).join('<br>') || '位置不够') + '</div></div>');
+      const isFireWS = (chk.blocks || []).some(b => b.k === 'fire');
+      const bs = (chk.blocks || []).slice(0, 3).map(b => b.t).join('；') || '这个尺寸不允许修改';
+      ai(nw.toFixed(2) + '×' + nh.toFixed(2) + ' 米的窗不允许修改：' + bs + '。',
+        '<div class="res bad"><div class="res-top"><span class="k">' + (isFireWS ? '规范不允许' : '不允许修改') + '</span><span class="tag">' + (isFireWS ? '规范拦截' : '有冲突') + '</span></div>' +
+        '<div class="res-adv">' + ((chk.blocks || []).map(b => '<s>·</s> ' + b.t).join('<br>') || '位置不够') + '</div></div>' + fireGuideHtml(chk.blocks));
       chips([
-        { label: '小一点试试', fn: () => send('把这扇窗加宽到' + Math.max(0.6, nw - 0.3).toFixed(1) + '米') },
-        { label: '还是原尺寸', fn: () => { } }
+        { label: '按规范抬高窗台到 0.9 m', fn: () => send('把这扇窗的窗台抬到0.9米') },
+        { label: '保持原尺寸', fn: () => { S.clearHighlight && S.clearHighlight(); ai('已保持原尺寸，取消本次修改。', null, false); } }
       ]);
+      return false;
+    }
+
+    const wCodePre = C.openingCodeCalc ? C.openingCodeCalc('window', room, { w: nw, h: nh, sill: nsill, id: d.id }) : null;
+    if (wCodePre && !wCodePre.ok) {
+      S.highlightWall(wall, 0xdd534f);
+      const badItems = wCodePre.items.filter(it => !it.pass);
+      const codeHtml = '<div class="res bad"><div class="res-top"><span class="k">规范不允许</span><span class="kl">窗地比 ' + (wCodePre.ratioFloor * 100).toFixed(1) + '%</span><span class="tag">规范拦截</span></div>' +
+        '<div class="res-adv">' + badItems.map(it => '<s>·</s> <b>' + it.metric + '</b>：' + it.value + '（要求 ' + it.limit + '，' + it.code + '）→ ' + it.advice).join('<br>') + '</div></div>';
+      ai((room ? room.num + ' 室窗' : '该窗') + '不允许改为 ' + nw.toFixed(2) + '×' + nh.toFixed(2) + 'm（台高 ' + nsill.toFixed(2) + 'm）：' + wCodePre.brief, codeHtml);
+      const csW = [];
+      if (wCodePre.minWForLight && wCodePre.minWForLight > nw) csW.push({ label: '按采光规范改宽到 ' + wCodePre.minWForLight.toFixed(2) + ' m', fn: () => send('把这扇窗宽度改成' + wCodePre.minWForLight.toFixed(2) + '米') });
+      if (nsill < 0.90) csW.push({ label: '按规范窗台抬至 0.90 m', fn: () => send('把这扇窗的窗台抬到0.9米') });
+      csW.push({ label: '保持原尺寸', fn: () => { S.clearHighlight && S.clearHighlight(); ai('已保持原尺寸，取消本次修改。', null, false); } });
+      chips(csW);
+      lastData = { window: d.name, room: room ? room.num : null, blocked: true, reason: wCodePre.brief, code: wCodePre };
       return false;
     }
 
@@ -4700,11 +5602,17 @@
     if (!S.inView(wall.floor, sp.x - 1.8, sp.y - 1.8, sp.x + 1.8, sp.y + 1.8)) S.focusDoor(wall, atF, room);
     const span = roomSpanOnWall(wall, room);
     if (slid) S.highlightWall(wall, 0xdd9a2c);
-    ai('把 ' + (room ? room.num + ' 室那扇窗' : (nd.name || '这扇窗')) + '改成了 ' +
-      nw.toFixed(2) + '×' + nh.toFixed(2) + ' 米、窗台高 ' + nsill.toFixed(2) + ' 米。' +
-      (slid ? slid + '。' : '') +
-      (chk.warns && chk.warns.length ? chk.warns[0] + '。' : '洞口校核过了，没撞上柱、梁和别的门窗。'),
-      winCard(nw, nh, nsill, chk));
+    const wCode = C.openingCodeCalc ? C.openingCodeCalc('window', room, { w: nw, h: nh, sill: nsill, id: nd.id }) : null;
+    if (!isPro()) {
+      ai((room ? room.num + ' 室窗' : '窗') + '已改为 ' + nw.toFixed(2) + '×' + nh.toFixed(2) + 'm（台高 ' + nsill.toFixed(2) + 'm）。' + (wCode ? wCode.brief : ''));
+    } else {
+      const codeHtml = wCode ? ('<div class="res ' + (wCode.ok ? 'ok' : 'warn') + '" style="margin-top:8px"><div class="res-top"><span class="k">窗地比 ' + (wCode.ratioFloor * 100).toFixed(1) + '%</span><span class="kl">窗墙比 ' + (wCode.ratioWall * 100).toFixed(1) + '%</span><span class="tag">' + (wCode.ok ? '规范达标' : '需整改') + '</span></div>' +
+        '<div class="res-adv">' + wCode.items.map(it => '<s>·</s> <b>' + it.metric + '</b>：' + it.value + '（要求 ' + it.limit + '，' + it.code + '）→ ' + it.advice).join('<br>') + '</div></div>') : '';
+      ai('把 ' + (room ? room.num + ' 室那扇窗' : (nd.name || '这扇窗')) + '改成了 ' +
+        nw.toFixed(2) + '×' + nh.toFixed(2) + ' 米、窗台高 ' + nsill.toFixed(2) + ' 米。' +
+        (slid ? slid + '。' : '') + (wCode ? wCode.brief : ''),
+        winCard(nw, nh, nsill, chk) + codeHtml);
+    }
     lastData = {
       window: nd.name, room: room ? room.num : null,
       size: { w: +nw.toFixed(2), h: +nh.toFixed(2), sill: +nsill.toFixed(2) },
@@ -4755,6 +5663,16 @@
     const side = pickWindowSide(room, p);
     const wall = M.walls.find(w => w.id === (room.sides || {})[side]);
     if (!wall) { ai('这间房找不到对应的墙。'); return; }
+    const fc0 = C.fireCheck && C.fireCheck('window', { wall: wall, room: room, w: p.width || 1.5, h: p.winH || 1.5, sill: p.sill == null ? .9 : p.sill });
+    if (fc0 && fc0.blocks && fc0.blocks.length) {
+      focusSoft(room);
+      S.highlightWall(wall, 0xdd534f);
+      const detail = fc0.blocks.map(b => '<s>·</s> ' + b.t).join('<br>');
+      ai(room.num + ' ' + (room.use || '') + ' ' + N.SIDE_CN[side] + '墙不允许开窗：' + fc0.blocks[0].t,
+        '<div class="res bad"><div class="res-top"><span class="k">规范不允许</span><span class="tag">规范拦截</span></div>' +
+        '<div class="res-adv">' + detail + '</div></div>' + fireGuideHtml(fc0.blocks));
+      return;
+    }
     ST.mode = 'window';
     ST.pending = { room: room, side: side, wall: wall, width: p.width || 1.5, winH: p.winH || 1.5, sill: p.sill == null ? .9 : p.sill, pref: p.pref || null };
     S.mode = 'window';
@@ -4833,9 +5751,10 @@
       ST.mode = 'idle'; S.mode = 'idle';
       finishMode();
       S.highlightWall(wall, 0xdd534f);
-      ai('这个位置不行，窗会撞上东西。',
-        '<div class="res bad"><div class="res-top"><span class="k">开不了</span><span class="tag">有冲突</span></div>' +
-        '<div class="res-adv">' + chk.blocks.map(b => '<s>·</s> ' + b.t).join('<br>') + '</div></div>');
+      const isFirePW = (chk.blocks || []).some(b => b.k === 'fire');
+      ai(isFirePW ? ('规范不允许在此开窗：' + chk.blocks[0].t) : '这个位置不行，窗会撞上东西。',
+        '<div class="res bad"><div class="res-top"><span class="k">' + (isFirePW ? '规范不允许' : '开不了') + '</span><span class="tag">' + (isFirePW ? '规范拦截' : '有冲突') + '</span></div>' +
+        '<div class="res-adv">' + chk.blocks.map(b => '<s>·</s> ' + b.t).join('<br>') + '</div></div>' + fireGuideHtml(chk.blocks));
       const cs = [];
       const sug = C.suggestWindowAt({ wall: wall, room: room, at: at, w: p.width, h: p.winH, sill: p.sill, equipments: eqs });
       if (sug && sug.d >= 0.2 && sug.d < 3.2) {
@@ -4861,7 +5780,7 @@
     const room = step.roomRef || (step.room ? A.roomByNum(step.room, step.floor) : null) || A.mem.ctx.room;
     const v = step.valve ? M.valves.find(x => x.id === step.valve || x.name === step.valve) : null;
     if (!room && !v) { ai('要关哪个阀？说个房间就行，比如「4 楼 405」。'); return false; }
-    startValve({ room: room, valve: step.valve, valveAction: step.action === 'open' ? 'open' : 'close' });
+    startValve({ room: room, valve: step.valve, valveAction: step.action === 'open' ? 'open' : 'close', text: step.text || '' });
     A.commit(step, { room: room, valve: ST.lastValve });
     return true;
   }
@@ -5066,7 +5985,7 @@
     const floor = step.floor != null ? step.floor : (A.mem.ctx.floor || (M.floors[0] && M.floors[0].level) || 1);
     const list = roomsFitting(dev, floor);
     if (!list.length) {
-      ai(floor + ' 楼没有能放下「' + dev.name + '」的房间了，换个楼层或者把这台换小一点。');
+      ai(floor + ' 楼没有能放下「' + dev.name + '」的房间了，建议更换其他承载达标的楼层房间。');
       lastData = { floor: floor, device: dev.name, rooms: [] };
       return false;
     }
@@ -5076,7 +5995,7 @@
       top.map(x => x.room.num + '（安全系数 ' + C.fmt(x.chk.K) + '）').join('、') +
       '。想放到哪一间？', null, true);
     chips(top.map(x => ({
-      label: '放到 ' + x.room.num, fn: () => send('把' + dev.name + '放到' + x.room.num + '室')
+      label: '放到 ' + x.room.num, fn: () => send('把刚才那台' + dev.name + '搬到' + x.room.num + '室正中间')
     })));
     lastData = {
       floor: floor, device: dev.name,
@@ -5115,7 +6034,7 @@
       const fit = roomsFitting(eq, to.floor).filter(x => x.room.id !== to.id);
       if (fit.length) {
         chips(fit.slice(0, 3).map(x => ({
-          label: '改放 ' + x.room.num, fn: () => send('把' + eq.name + '放到' + x.room.num + '室')
+          label: '改放 ' + x.room.num, fn: () => send('把刚才那台' + eq.name + '搬到' + x.room.num + '室正中间')
         })));
       }
       return false;
@@ -5129,7 +6048,7 @@
       ai('先别搬：' + to.num + ' 室的楼板吃不消「' + eq.name + '」，安全系数只有 ' + C.fmt(r.K) +
         '（' + r.v.word + '）。这间最多还能加 ' + Math.max(0, Math.round(r.Pmax_kg / 100) / 10) + ' 吨。设备留在 ' + from.num + '。');
       const fit = roomsFitting(eq, to.floor).filter(x => x.room.id !== to.id && x.chk.verdict !== 'bad');
-      if (fit.length) chips(fit.slice(0, 3).map(x => ({ label: '改放 ' + x.room.num, fn: () => send('把' + eq.name + '放到' + x.room.num + '室') })));
+      if (fit.length) chips(fit.slice(0, 3).map(x => ({ label: '改放 ' + x.room.num, fn: () => send('把刚才那台' + eq.name + '搬到' + x.room.num + '室正中间') })));
       return false;
     }
 
@@ -5159,11 +6078,20 @@
     const obf = C.obstruct({ room: to, equip: eq, cx: eq.x, cy: eq.y, others: othersIn(to).filter(e => e !== eq) });
     markClash(obf);
     const fi = faceInfo(to, eq);
-    /* 搬到新房间，门洞得按这间房重新量一遍：进不来就等于白搬 */
+    /* 搬到新房间，门洞得按这间房重新量一遍（反复搬运也要重新给备选项，不能被 ST.doorAsked 吞掉） */
+    delete ST.doorAsked[to.id];
     const pd = C.passDoor({ room: to, equip: eq });
     eq._door = pd;
-    // 门的事先算出来（quiet：不单独说话），跟"搬到哪、多少系数"拼成一句话一起说
-    const doorNote = pd.ok ? '' : askDoorWiden(to, eq, pd, true);
+    // 先暂存 askDoorWiden 产出的按钮，等 ai(...) 输出后再统一合并显示在回复正下方
+    let doorNote = '', doorChips = [];
+    if (!pd.ok) {
+      const prevMute = ST.mute;
+      const prevQ = chipQ.slice();
+      ST.mute = true; chipQ = [];
+      doorNote = askDoorWiden(to, eq, pd, true) || '';
+      if (chipQ.length) doorChips = chipQ[chipQ.length - 1].slice();
+      ST.mute = prevMute; chipQ = prevQ;
+    }
 
     ai('搬到 ' + to.num + ' 室了，放在' + prefTxt + '那边' + (fi ? '，' + faceTxt(fi) : '') +
       '。按这间的新位置重算，安全系数 ' + C.fmt(r.K) + '（' + r.v.word + '）。' +
@@ -5171,10 +6099,11 @@
       (doorNote ? '另外，' + doorNote : ''),
       card(r));
 
-    chips([
+    const moveCs = doorChips.concat([
       { label: '看计算书', fn: () => openCalc() },
-      { label: '换回 ' + from.num, fn: () => send('把' + eq.name + '搬回' + from.num + '室') }
+      { label: '换回 ' + from.num, fn: () => send('把刚才那台' + eq.name + '搬回' + from.num + '室') }
     ]);
+    chips(moveCs);
     lastData = {
       moved_to: to.num, from: from.num, at: [+eq.x.toFixed(2), +eq.y.toFixed(2)],
       pref: prefTxt, k: +C.fmt(r.K), verdict: r.verdict, door_ok: pd.ok
@@ -5423,30 +6352,75 @@
     return true;
   }
 
-  /* 改尺寸/单重：改完立刻复算，碰了就说撞到谁 */
+  /* 重新计算当前/打通后联通大板的楼板安全系数 */
+  async function stepRecalc(step) {
+    const A = window.BIM.agent;
+    const room = (step && step.room) ? findRoom(step.room) : (ST.room || (ST.sel && M.rooms.find(r => r.id === ST.sel.room)));
+    const sp = room ? spaceOf(room).space : null;
+    let eq = resolveEq(step || {});
+    if (!eq && sp) {
+      const onPlate = othersIn(sp);
+      if (onPlate.length) eq = onPlate[onPlate.length - 1];
+    }
+    if (!eq && ST.placed && ST.placed.length) eq = ST.placed[ST.placed.length - 1];
+    if (!eq) {
+      ai('当前房间或联通大板上还没有已放置的设备，先放一台设备再复核安全系数。');
+      return false;
+    }
+    const rm = M.rooms.find(r => r.id === eq.room) || room;
+    if (!rm) return false;
+    const spEq = spaceOf(rm).space;
+    const others = othersIn(spEq).filter(e => e !== eq);
+    const r = C.check({ room: rm, equip: eq, cx: eq.x, cy: eq.y, others: others });
+    ST.last = r; ST.sel = eq; ST.room = rm;
+    A.mem.lastResult = r; A.mem.lastPlaced = eq;
+    const plateTxt = r.merged && r.plate
+      ? ('已按打通后的联通大板（' + r.plate.rooms.map(x => x.num).join(' + ') + '，' + r.lx.toFixed(2) + '×' + r.ly.toFixed(2) + ' m）')
+      : ('按 ' + rm.num + ' 室（' + r.lx.toFixed(2) + '×' + r.ly.toFixed(2) + ' m）');
+    ai(plateTxt + '重新计算「' + eq.name + '」承载安全系数：K = ' + C.fmt(r.K) + '（' + r.v.word + '）。', card(r));
+    const rcs = [];
+    if (r && r.K < 1.3 && eq) {
+      rcs.push({ label: '查看哪间能放', fn: () => showFeasibleRooms(eq, rm) });
+      roomsFittingAll(eq, rm && rm.id).slice(0, 2).forEach(x => {
+        rcs.push({ label: '改放到 ' + x.room.num + ' 室（K=' + C.fmt(x.chk.K) + '）', fn: () => send('把刚才那台' + eq.name + '搬到' + x.room.num + '室正中间') });
+      });
+    }
+    rcs.push({ label: '看计算书', fn: () => openCalc() });
+    chips(rcs);
+    lastData = { room: rm.num, equip: eq.name, k: +C.fmt(r.K), merged: !!r.merged, plate_m: [+r.lx.toFixed(2), +r.ly.toFixed(2)] };
+    return true;
+  }
+
+  /* 设备规格固定：严禁改小真实设备尺寸或减轻自重 */
   async function stepResize(step) {
     const A = window.BIM.agent;
     const eq = resolveEq(step);
-    if (!eq) { ai('现在还没有可改的设备。先放一台，或者点一下要改的那台。'); return false; }
+    if (!eq) { ai('当前没有已选中的设备。注意：真实医疗与机电设备的尺寸和自重由厂家规格固定，不允许改小。'); return false; }
     const room = M.rooms.find(r => r.id === eq.room);
     if (!room) return false;
 
     const has = step.width != null || step.depth != null || step.height != null || step.weight != null;
-    if (!has) {
-      ai('「' + eq.name + '」现在是 ' + eq.w.toFixed(2) + '×' + eq.d.toFixed(2) + '×' + eq.h.toFixed(2) +
-        ' 米、' + (eq.weight / 1000).toFixed(2) + ' 吨。要改哪个？');
-      chips([
-        { label: '小一点', fn: () => send('把' + eq.name + '改小一点') },
-        { label: '大一点', fn: () => send('把' + eq.name + '加大一点') },
-        { label: '按 2 吨算', fn: () => send('把' + eq.name + '按2吨算') }
-      ]);
+    const shrinking = !has
+      || (step.width != null && +step.width < eq.w - 1e-4)
+      || (step.depth != null && +step.depth < eq.d - 1e-4)
+      || (step.height != null && +step.height < eq.h - 1e-4)
+      || (step.weight != null && +step.weight < eq.weight - 1e-4);
+    if (shrinking) {
+      ai('不允许改小设备：「' + eq.name + '」的外形尺寸（' + eq.w.toFixed(2) + '×' + eq.d.toFixed(2) + '×' + eq.h.toFixed(2) +
+        ' m）与自重（' + (eq.weight / 1000).toFixed(2) + ' t）由厂家规格固定，不能通过缩小设备来凑门洞或楼板承载。请采用拓宽可行门洞、更换合格房间或楼板加固方案。',
+        '<div class="res bad"><div class="res-top"><span class="k">不允许改小</span><span class="tag">设备规格固定</span></div>' +
+        '<div class="res-adv"><s>·</s> 真实设备尺寸与重量不可随意缩减<br><s>·</s> 建议：更换门洞与承载均达标的房间，或对楼板进行加固</div></div>');
+      const alt = altRoomFor(room, eq);
+      const cs = [];
+      if (alt) cs.push({ label: '改放到 ' + alt.num + ' 室', fn: () => send('把' + eq.name + '放到' + alt.num + '室') });
+      if (cs.length) chips(cs);
       return false;
     }
 
-    const nw = step.width != null ? Math.max(0.2, +step.width) : eq.w;
-    const nd = step.depth != null ? Math.max(0.2, +step.depth) : eq.d;
-    const nh = step.height != null ? Math.max(0.2, +step.height) : eq.h;
-    const nW = step.weight != null ? Math.max(1, +step.weight) : eq.weight;
+    const nw = step.width != null ? Math.max(eq.w, +step.width) : eq.w;
+    const nd = step.depth != null ? Math.max(eq.d, +step.depth) : eq.d;
+    const nh = step.height != null ? Math.max(eq.h, +step.height) : eq.h;
+    const nW = step.weight != null ? Math.max(eq.weight, +step.weight) : eq.weight;
     const before = eqSnap(eq);
 
     eq.w = nw; eq.d = nd; eq.h = nh; eq.weight = nW;
@@ -5844,17 +6818,34 @@
 
     if (!best || best.w < nw - 1e-6) {
       S.highlightWall(wall, 0xdd534f);
-      const cap = best ? '最多只能到 ' + best.w.toFixed(2) + ' m' : '两侧都扩不动';
-      const blocks = (best ? best.chk.blocks : (plan.blocked || [])).map(b => b.t);
-      ai(nw.toFixed(2) + '×' + nh.toFixed(2) + ' 米开不了：' + widenSidesTxt(plan) + '，' + cap + '。' +
-        (blocks.length ? blocks.join('；') + '。' : '') + '要不门小一点，或者先把门挪个位置？',
-        '<div class="res bad"><div class="res-top"><span class="k">开不了</span><span class="tag">有碰撞</span></div>' +
+      const rawBlocks = (best ? best.chk.blocks : (plan.blocked || []));
+      const isFireDS = rawBlocks.some(b => b.k === 'fire');
+      const cap = best ? '最多只能到 ' + best.w.toFixed(2) + ' m' : '不允许修改';
+      const blocks = rawBlocks.map(b => b.t);
+      ai(isFireDS
+        ? ('规范不允许将门改为 ' + nw.toFixed(2) + '×' + nh.toFixed(2) + ' m：' + (blocks[0] || ''))
+        : (nw.toFixed(2) + '×' + nh.toFixed(2) + ' 米开不了：' + widenSidesTxt(plan) + '，' + cap + '。' + (blocks.length ? blocks.join('；') + '。' : '')),
+        '<div class="res bad"><div class="res-top"><span class="k">' + (isFireDS ? '规范不允许' : '不允许修改') + '</span><span class="tag">' + (isFireDS ? '规范拦截' : '有冲突') + '</span></div>' +
         '<div class="res-adv">' + (blocks.length ? blocks.map(b => '<s>·</s> ' + b).join('<br>')
-          : '<s>·</s> ' + widenSidesTxt(plan)) + '</div></div>');
-      const cs = [{ label: '还是原尺寸', fn: () => { } }];
-      if (best) cs.push({ label: '改成 ' + best.w.toFixed(2) + ' m', fn: () => doWidenDoor(room, d, best.w, nh) });
-      cs.push({ label: '把门挪一下', fn: () => send('把门往左挪半米') });
+          : '<s>·</s> ' + widenSidesTxt(plan)) + '</div></div>' + fireGuideHtml(rawBlocks));
+      const cs = [{ label: '保持原尺寸', fn: () => { S.clearHighlight && S.clearHighlight(); ai('已保持原尺寸，取消本次修改。', null, false); } }];
+      if (best && !isFireDS) cs.push({ label: '改成 ' + best.w.toFixed(2) + ' m', fn: () => doWidenDoor(room, d, best.w, nh) });
       chips(cs);
+      return false;
+    }
+
+    const dCodePre = C.openingCodeCalc ? C.openingCodeCalc('door', room, { w: best.w, h: nh, id: d.id }) : null;
+    if (dCodePre && !dCodePre.ok) {
+      S.highlightWall(wall, 0xdd534f);
+      const badItems = dCodePre.items.filter(it => !it.pass);
+      const dCodeHtml = '<div class="res bad"><div class="res-top"><span class="k">规范不允许</span><span class="kl">净宽 ' + dCodePre.netW + ' m（限值 ≥ ' + dCodePre.reqNet.toFixed(2) + ' m）</span><span class="tag">规范拦截</span></div>' +
+        '<div class="res-adv">' + badItems.map(it => '<s>·</s> <b>' + it.metric + '</b>：' + it.value + '（' + it.code + '）→ ' + it.advice).join('<br>') + '</div></div>';
+      ai('不允许将门改为 ' + best.w.toFixed(2) + '×' + nh.toFixed(2) + ' m：' + dCodePre.brief, dCodeHtml);
+      chips([
+        { label: '按规范改为 ' + dCodePre.minGross.toFixed(2) + ' m 宽', fn: () => send('把这扇门宽度改成' + dCodePre.minGross.toFixed(2) + '米') },
+        { label: '保持原尺寸', fn: () => { S.clearHighlight && S.clearHighlight(); ai('已保持原尺寸，取消本次修改。', null, false); } }
+      ]);
+      lastData = { door: d.code || d.name, door_id: d.id, blocked: true, reason: dCodePre.brief, code: dCodePre };
       return false;
     }
 
@@ -5925,19 +6916,35 @@
     return true;
   }
 
-  /* 同层里还有哪间房"门够大、搬得进去"——门拓不了的时候给个退路 */
+  /* 同层里真正可行的备选房间：排除当前已打通的同一联通块、排除走廊/管井/楼梯间、校验自身门洞与空间尺寸、优先承载达标 */
   function altRoomFor(room, eq) {
     if (!room || !eq) return null;
-    const cands = (M.rooms || []).filter(r => r.floor === room.floor && r.id !== room.id && r.zone !== 'corr');
-    const ok = cands.filter(r => C.passDoor({ room: r, equip: eq }).ok);
-    if (!ok.length) return null;
-    // 机房优先，其次挑大的：设备本来就该往机房塞
-    ok.sort((a, b) => {
-      const sa = (/机房/.test(a.use) ? 1000 : 0) + a.area;
-      const sb = (/机房/.test(b.use) ? 1000 : 0) + b.area;
-      return sb - sa;
+    const pl = (C.plateOf && room) ? C.plateOf(room) : null;
+    const skipIds = new Set((pl && pl.ids && pl.ids.length) ? pl.ids : [room.id]);
+    const minDim = Math.min(eq.w || 1, eq.d || 1) + 0.4;
+    const cands = (M.rooms || []).filter(r => {
+      if (r.floor !== room.floor || skipIds.has(r.id)) return false;
+      if (r.zone === 'corr' || r.zone === 'core') return false;
+      if (/楼梯|电梯|强电|弱电|管井|配电/.test(r.use || '')) return false;
+      if ((r.x1 - r.x0) < minDim || (r.y1 - r.y0) < minDim) return false;
+      // 必须有真正够宽的门（且不能借用当前已打通块的门）
+      const ownDoors = (M.doors || []).filter(d => d.floor === r.floor && d.room === r.id);
+      const needW = Math.min(eq.w || 1, eq.d || 1) + 0.12;
+      const needH = (eq.h || 1) + 0.08;
+      return ownDoors.some(d => d.w >= needW - 1e-4 && d.h >= needH - 1e-4);
     });
-    return ok[0];
+    if (!cands.length) return null;
+    const scored = cands.map(r => {
+      const cx = (r.x0 + r.x1) / 2, cy = (r.y0 + r.y1) / 2;
+      const chk = C.check ? C.check({ room: r, equip: eq, cx: cx, cy: cy, others: othersIn(r) }) : { K: 1 };
+      return { r: r, K: chk.K || 0 };
+    });
+    scored.sort((a, b) => {
+      const pa = (a.K >= 1.3 ? 10000 : 0) + (/机房/.test(a.r.use) ? 1000 : 0) + a.r.area;
+      const pb = (b.K >= 1.3 ? 10000 : 0) + (/机房/.test(b.r.use) ? 1000 : 0) + b.r.area;
+      return pb - pa;
+    });
+    return scored[0].r;
   }
 
   /* ---------------- 门不够宽 → 问一句要不要拓宽 ----------------
@@ -6006,15 +7013,16 @@
         '<div class="res-adv">' + widenSidesTxt(plan) + '。' + cap + '，差距 ' +
         (nw - (plan.best ? plan.best.w : d.w)).toFixed(2) + ' m。</div></div>');
       const cs = [];
-      if (alt && eq) cs.push({ label: '改放到 ' + alt.num + ' 室', fn: () => send('把' + eq.name + '放到' + alt.num + '室') });
-      if (eq) cs.push({ label: '把设备改小一点', fn: () => send('把' + eq.name + '改小一点') });
-      // 只能拓一部分时，给一个"就按能到的宽度先拓"的出口
-      if (plan.best && plan.best.w > d.w + 0.01) {
-        cs.push({
-          label: '先拓到 ' + plan.best.w.toFixed(2) + ' m',
-          fn: () => doWidenDoor(room, d, plan.best.w, nh)
+      if (eq) {
+        cs.push({ label: '查看哪间能放', fn: () => showFeasibleRooms(eq, room) });
+        const feas = roomsFittingAll(eq, room && room.id).filter(x => x.doorOk);
+        const picks = feas.length ? feas : roomsFittingAll(eq, room && room.id);
+        picks.slice(0, 2).forEach(x => {
+          cs.push({ label: '改放到 ' + x.room.num + ' 室（K=' + C.fmt(x.chk.K) + '）', fn: () => send('把刚才那台' + eq.name + '搬到' + x.room.num + '室正中间') });
         });
       }
+      if (!cs.length && alt && eq) cs.push({ label: '改放到 ' + alt.num + ' 室', fn: () => send('把刚才那台' + eq.name + '搬到' + alt.num + '室正中间') });
+      cs.push({ label: '不改门', fn: () => toast('门保持原样') });
       chips(cs);
       return t2;
     }
@@ -6029,10 +7037,17 @@
       '<div class="res-grid"><div><i>门洞现状</i><b>' + d.w.toFixed(2) + '×' + d.h.toFixed(2) + ' m</b></div>' +
       '<div><i>至少需要</i><b>' + nw.toFixed(2) + '×' + nh.toFixed(2) + ' m</b></div></div>' +
       '<div class="res-adv">' + widenSidesTxt(plan) + ' → ' + modeTxt + '</div></div>');
-    chips([
-      { label: '把门拓到 ' + nw.toFixed(2) + ' m', fn: () => doWidenDoor(room, d, nw, nh) },
-      { label: '先不改门', fn: () => toast('门保持原样，设备先放着了') }
-    ]);
+    const awCs = [
+      { label: '把门拓到 ' + nw.toFixed(2) + ' m', fn: () => doWidenDoor(room, d, nw, nh) }
+    ];
+    if (eq && ST.last && ST.last.K < 1.3) {
+      awCs.push({ label: '查看哪间能放', fn: () => showFeasibleRooms(eq, room) });
+      roomsFittingAll(eq, room && room.id).slice(0, 2).forEach(x => {
+        awCs.push({ label: '改放到 ' + x.room.num + ' 室（K=' + C.fmt(x.chk.K) + '）', fn: () => send('把刚才那台' + eq.name + '搬到' + x.room.num + '室正中间') });
+      });
+    }
+    awCs.push({ label: '先不改门', fn: () => toast('门保持原样，设备先放着了') });
+    chips(awCs);
     return t3;
   }
 
@@ -6070,10 +7085,22 @@
       '<div class="res-grid"><div><i>最宽的门</i><b>' + Math.max.apply(null, rows.map(r => r.c.w)).toFixed(2) + ' m</b></div>' +
       '<div><i>至少需要</i><b>' + pd.needW.toFixed(2) + ' m</b></div></div>' +
       '<div class="res-adv">' + list + '</div></div>');
-    chips(rows.map(r => ({
-      label: (r.can ? '拓 ' : '试拓 ') + nmC(r) + '「' + (r.c.name || '门') + '」→ ' + r.nw.toFixed(2) + ' m',
+    // 只提供真正能拓到位的有效备选项，绝不给出注定失败的「试拓」按钮
+    const validRows = rows.filter(r => r.can);
+    const whichCs = validRows.map(r => ({
+      label: '拓 ' + nmC(r) + '「' + (r.c.name || '门') + '」→ ' + r.nw.toFixed(2) + ' m',
       fn: () => doWidenDoor(room, r.c.door, r.nw, r.nh)
-    })).concat([{ label: '不改门', fn: () => toast('门保持原样，设备先放着了') }]));
+    }));
+    // 若当前打通后楼板仍超重（K < 1.3）或无门可拓，直接把全楼真正能放的备选房间列出来
+    if (eq && ((ST.last && ST.last.K < 1.3) || !validRows.length)) {
+      whichCs.push({ label: '查看哪间能放', fn: () => showFeasibleRooms(eq, room) });
+      const feas = roomsFittingAll(eq, room && room.id);
+      feas.slice(0, 2).forEach(x => {
+        whichCs.push({ label: '改放到 ' + x.room.num + ' 室（K=' + C.fmt(x.chk.K) + '）', fn: () => send('把刚才那台' + eq.name + '搬到' + x.room.num + '室正中间') });
+      });
+    }
+    whichCs.push({ label: '不改门', fn: () => toast('门保持原样，设备先放着了') });
+    chips(whichCs);
     return t;
   }
 
@@ -6100,8 +7127,7 @@
           : '<s>·</s> 两侧余量加起来不够 ' + nw.toFixed(2) + ' m') + '</div></div>');
       const cs = [];
       if (alt && eq) cs.push({ label: '改放到 ' + alt.num + ' 室', fn: () => send('把' + eq.name + '放到' + alt.num + '室') });
-      if (eq) cs.push({ label: '把设备改小一点', fn: () => send('把' + eq.name + '改小一点') });
-      chips(cs);
+      if (cs.length) chips(cs);
       return false;
     }
 
@@ -6139,21 +7165,36 @@
     const growR = ((best.w - d.w) / 2 - (at - best.at));
     const growTxt = '左侧扩了 ' + Math.max(0, growL).toFixed(2) + ' m、右侧扩了 ' + Math.max(0, growR).toFixed(2) + ' m';
 
-    ai('「' + d.name + '」拓到 ' + best.w.toFixed(2) + ' m 宽、' + nh.toFixed(2) + ' m 高' + shiftTxt +
-      '：' + growTxt + '。开门校核通过：' + ((chk.warns && chk.warns[0]) || '门口 0.9 m 开启范围里没有设备，门能正常开合') +
-      '。' + passTxt +
-      (r2 ? ' 门定了以后把设备的受力重算了一遍，最终安全系数 ' + C.fmt(r2.K) + '（' + r2.v.word + '）。' : ''),
-      (r2 ? card(r2) : '') +
-      '<div class="res ok" style="margin-top:8px"><div class="res-top"><span class="k">可以开</span><span class="tag">开门校核通过</span></div>' +
-      '<div class="res-grid"><div><i>门宽</i><b>' + best.w.toFixed(2) + ' m</b></div>' +
-      '<div><i>门高</i><b>' + nh.toFixed(2) + ' m</b></div>' +
-      '<div><i>左侧扩</i><b>' + Math.max(0, growL).toFixed(2) + ' m</b></div>' +
-      '<div><i>右侧扩</i><b>' + Math.max(0, growR).toFixed(2) + ' m</b></div></div></div>');
+    const dCode = C.openingCodeCalc ? C.openingCodeCalc('door', room, { w: best.w, h: nh, id: nd.id }) : null;
+    if (!isPro()) {
+      ai('「' + d.name + '」已改为 ' + best.w.toFixed(2) + '×' + nh.toFixed(2) + 'm。' + (dCode ? dCode.brief : '') + (passTxt ? ' ' + passTxt : '') +
+        (r2 ? (' 最终安全系数 K=' + C.fmt(r2.K) + '（' + r2.v.word + '）。') : ''), r2 ? card(r2) : null);
+    } else {
+      const dCodeHtml = dCode ? ('<div class="res ' + (dCode.ok ? 'ok' : 'bad') + '" style="margin-top:8px"><div class="res-top"><span class="k">' + (dCode.ok ? ('净宽 ' + dCode.netW + ' m') : '规范不允许') + '</span><span class="kl">限值 ≥ ' + dCode.reqNet.toFixed(2) + ' m</span><span class="tag">' + (dCode.ok ? '规范达标' : '规范拦截') + '</span></div>' +
+        '<div class="res-adv">' + dCode.items.map(it => '<s>·</s> <b>' + it.metric + '</b>：' + it.value + '（' + it.code + '）→ ' + it.advice).join('<br>') + '</div></div>') : '';
+      const passCard = (dCode && !dCode.ok) ? '' : (
+        '<div class="res ok" style="margin-top:8px"><div class="res-top"><span class="k">可以开</span><span class="tag">开门校核通过</span></div>' +
+        '<div class="res-grid"><div><i>门宽</i><b>' + best.w.toFixed(2) + ' m</b></div>' +
+        '<div><i>门高</i><b>' + nh.toFixed(2) + ' m</b></div>' +
+        '<div><i>左侧扩</i><b>' + Math.max(0, growL).toFixed(2) + ' m</b></div>' +
+        '<div><i>右侧扩</i><b>' + Math.max(0, growR).toFixed(2) + ' m</b></div></div></div>'
+      );
+      ai('「' + d.name + '」拓到 ' + best.w.toFixed(2) + ' m 宽、' + nh.toFixed(2) + ' m 高' + shiftTxt +
+        '：' + growTxt + '。' + (dCode ? dCode.brief : '') + ' ' + passTxt +
+        (r2 ? ' 最终安全系数 ' + C.fmt(r2.K) + '（' + r2.v.word + '）。' : ''),
+        (r2 ? card(r2) : '') + dCodeHtml + passCard);
+    }
 
-    // 验算完了，下面直接给计算书入口
+    // 验算完了：若承载不达标（K < 1.3），直接给全楼可放备选房间入口；并给计算书入口
     const cs = [];
+    if (r2 && r2.K < 1.3 && eq) {
+      cs.push({ label: '查看哪间能放', fn: () => showFeasibleRooms(eq) });
+      const feas = roomsFittingAll(eq, room && room.id);
+      feas.slice(0, 2).forEach(x => {
+        cs.push({ label: '改放到 ' + x.room.num + ' 室（K=' + C.fmt(x.chk.K) + '）', fn: () => send('把刚才那台' + eq.name + '搬到' + x.room.num + '室正中间') });
+      });
+    }
     if (r2) cs.push({ label: '看计算书', fn: () => openCalc() });
-    if (eq && pd2 && !pd2.ok) cs.push({ label: '把设备改小一点', fn: () => send('把' + eq.name + '改小一点') });
     cs.push({ label: '看看这扇门', fn: () => stepDoorInfo({}) });
     chips(cs);
 
@@ -6566,37 +7607,59 @@
     pipePop.querySelectorAll('[data-lay]').forEach(b => {
       b.classList.toggle('off', !s.layer[b.dataset.lay]);
     });
-    pipePop.querySelectorAll('[data-knd]').forEach(b => {
-      b.classList.toggle('off', !s.kind[b.dataset.knd]);
+    syncPipePopUI();
+  }
+  const PIPE_VIS = { hvac: true, water: true, medgas: true, weak: true, light: true, socket: true, power: true };
+  function syncPipePopUI() {
+    if (!pipePop) return;
+    const allKeys = ['hvac', 'water', 'medgas', 'weak', 'light', 'socket', 'power'];
+    const isAll = allKeys.every(k => !!PIPE_VIS[k]);
+    pipePop.querySelectorAll('button[data-pvis]').forEach(b => {
+      const k = b.dataset.pvis;
+      const on = k === 'all' ? isAll : !!PIPE_VIS[k];
+      b.classList.toggle('on', on);
+      b.classList.toggle('off', !on);
     });
+  }
+  function applyUnifiedPipeVis() {
+    syncPipePopUI();
+    if (S.setPipeVisibility) S.setPipeVisibility(PIPE_VIS);
   }
   function buildPipePop(bar) {
     pipePop = document.createElement('div');
     pipePop.className = 'pipe-pop';
+    const MEP_SYS = [
+      { k: 'all', n: '全部管线' },
+      { k: 'hvac', n: '暖通新风' },
+      { k: 'water', n: '给排水' },
+      { k: 'medgas', n: '医用气体' },
+      { k: 'weak', n: '弱电桥架' }
+    ];
+    const ELEC_SYS = [
+      { k: 'light', n: '照明' },
+      { k: 'socket', n: '插座' },
+      { k: 'power', n: '动力' }
+    ];
     pipePop.innerHTML =
-      '<div class="pp-t">管线图层<i>关掉的层不画，其余照旧</i></div>' +
-      '<div class="pp-row">' + PIPE_LAYERS.map(x =>
-        '<button data-lay="' + x.k + '" class="on">' + x.n + '</button>').join('') + '</div>' +
-      '<div class="pp-t">按分路</div>' +
-      '<div class="pp-row">' + PIPE_KINDS.map(x =>
-        '<button data-knd="' + x.k + '" class="on">' + x.n + '</button>').join('') + '</div>' +
-      '<div class="pp-row pp-all"><button data-all="1">全部显示</button></div>';
+      '<div class="pp-t">按专业用途<i>点击开关对应管线</i></div>' +
+      '<div class="pp-row">' + MEP_SYS.map(x =>
+        '<button data-pvis="' + x.k + '" class="on">' + x.n + '</button>').join('') + '</div>' +
+      '<div class="pp-t">强电按分路</div>' +
+      '<div class="pp-row">' + ELEC_SYS.map(x =>
+        '<button data-pvis="' + x.k + '" class="on">' + x.n + '</button>').join('') + '</div>';
     bar.appendChild(pipePop);
     pipePop.addEventListener('click', e => {
-      const b = e.target.closest('button');
+      const b = e.target.closest('button[data-pvis]');
       if (!b) return;
-      const s = pipeState();
-      if (b.dataset.all) {
-        PIPE_LAYERS.forEach(x => { s.layer[x.k] = true; });
-        PIPE_KINDS.forEach(x => { s.kind[x.k] = true; });
-      } else if (b.dataset.lay) {
-        s.layer[b.dataset.lay] = !s.layer[b.dataset.lay];
-      } else if (b.dataset.knd) {
-        s.kind[b.dataset.knd] = !s.kind[b.dataset.knd];
+      const k = b.dataset.pvis;
+      const allKeys = ['hvac', 'water', 'medgas', 'weak', 'light', 'socket', 'power'];
+      if (k === 'all') {
+        allKeys.forEach(x => { PIPE_VIS[x] = true; });
+      } else {
+        PIPE_VIS[k] = !PIPE_VIS[k];
       }
       e.stopPropagation();
-      paintPipePop();
-      applyPipeFilter();
+      applyUnifiedPipeVis();
     });
     /* 悬停才出来：鼠标离开按钮和浮层都给它 260 ms 的回旋余地，
        否则从按钮滑到浮层中间那几像素的缝里就闪没了 */
@@ -6714,11 +7777,45 @@
            以前只在 showConduits(true) 里才建，结果平时看楼层根本见不到箱子，
            门洞压在它身上被拦下来时用户眼前什么都没有。
            这里电气数据一算好就把它挂上去，之后只跟楼层聚焦走。 */
-        S.rebuildPanels();
+        if (S.rebuildElectric) S.rebuildElectric(); else S.rebuildPanels();
       } catch (e) { console.warn('elec build failed', e && e.message); }
     }
     S.onPick = onPick;
     TTS.init();
+    // 左侧对话栏宽度拖动调节（实时通知 3D 画布自适应重绘）
+    (function initSideResizer() {
+      const side = document.querySelector('.side');
+      const handle = $('sideResizer');
+      if (!side || !handle) return;
+      const LS_W = 'aibim.side.w';
+      const savedW = parseInt(localStorage.getItem(LS_W) || '0', 10);
+      if (savedW >= 260 && savedW <= 680) side.style.width = savedW + 'px';
+      let drag = null;
+      handle.addEventListener('pointerdown', e => {
+        e.preventDefault();
+        drag = { x0: e.clientX, w0: side.getBoundingClientRect().width };
+        handle.classList.add('dragging');
+        document.body.classList.add('resizing-side');
+      });
+      window.addEventListener('pointermove', e => {
+        if (!drag) return;
+        const maxW = Math.min(680, Math.max(360, window.innerWidth - 360));
+        const nw = Math.max(260, Math.min(maxW, Math.round(drag.w0 + (e.clientX - drag.x0))));
+        side.style.width = nw + 'px';
+        window.dispatchEvent(new Event('resize'));
+      });
+      const endDrag = () => {
+        if (!drag) return;
+        const w = Math.round(side.getBoundingClientRect().width);
+        try { localStorage.setItem(LS_W, String(w)); } catch (e) { }
+        drag = null;
+        handle.classList.remove('dragging');
+        document.body.classList.remove('resizing-side');
+        window.dispatchEvent(new Event('resize'));
+      };
+      window.addEventListener('pointerup', endDrag);
+      window.addEventListener('pointercancel', endDrag);
+    })();
     buildFloors();
     buildToolbar();
     // 模型树：树上点节点 → 定位 + 右侧属性；三维里点构件 → 树上跟过去
@@ -6739,6 +7836,13 @@
     S.setXray(ST.xray);
     S.setDuctsVisible(true);
 
+    const seg = $('modeSeg');
+    if (seg) {
+      seg.querySelectorAll('button[data-vmode]').forEach(b => {
+        b.onclick = () => setViewMode(b.dataset.vmode, false);
+      });
+      setViewMode(VIEW_MODE, true);
+    }
     $('btnMic').onclick = toggleMic;
     const vd = $('btnVoiceDone');
     if (vd) vd.onclick = finishVoice;
@@ -6849,6 +7953,11 @@
     paintCtx();
     paintAI();
     autoConnect();
+    /* 兜底同步：三维模型首次加载会长时间占用主线程（1500+ 构件），启动时那一次 sync
+       可能被推迟十几秒，甚至因为 fetch 排队而错过。这里按 2.5s / 6s / 12s 多对几次，
+       确保页面无论多慢最终都落在服务端模型（qwen3.8-27b）上。
+       幂等：配置已一致时 autoConnect 直接返回，不会重复弹提示。 */
+    [2500, 6000, 12000].forEach(ms => setTimeout(() => { try { autoConnect(); } catch (e) { } }, ms));
     // 第一次来且没接大模型：提醒一次入口在哪
     let uiPref = {};
     try { uiPref = JSON.parse(localStorage.getItem('aibim.ui.v1') || '{}'); } catch (e) { }
@@ -6870,12 +7979,12 @@
 
     // 欢迎
     setTimeout(() => {
-      ai('我在。可以直接说：把空压机放到 2 楼 202 靠里。');
+      ai('欢迎使用「韧性医院」智能运维系统，可直接说话或点击下方快捷体验：', null, false);
       chips([
-        { label: '空压机放到 2 楼 202 靠里', fn: () => send('把空压机放到2楼202靠里一些') },
-        { label: '306 靠走廊开 1.5 米门', fn: () => send('在3楼306靠走廊的位置开一个1.5米宽的门') },
-        { label: '关 405 总阀影响谁', fn: () => send('关闭4楼405的阀门会影响哪些房间') },
-        { label: '导入自己的 IFC', fn: () => $('fileIfc').click() }
+        { label: '3.0T 核磁共振放到 4 楼 421', fn: () => send('把3.0T核磁共振放到4楼421') },
+        { label: '415 和 421 打通并重算安全系数', fn: () => send('把415和421打通，重新计算打通后的安全系数') },
+        { label: '关 409 支管风阀看流向影响', fn: () => send('关掉4楼409支管风阀，看看流向影响') },
+        { label: '4 楼强电照明回路断电测试', fn: () => send('关掉4楼照明回路，看看影响哪些房间') }
       ]);
       S.setFocus(0);
     }, 320);
@@ -7005,11 +8114,313 @@
       list_scene: a => runTool({ act: 'scene', text: '', what: a.what || 'all' }),
       toggle_valve: a => runTool({ act: 'valve', text: '', room: a.room, floor: a.floor, valve: a.valve, action: a.action === 'open' ? 'open' : 'close' }),
       query_impact: a => runTool({ act: 'impact', text: '', room: a.room, valve: a.valve }),
+      query_model_capabilities: async () => { const cap = window.BIM.mcp.capabilities(M); return { ok: true, data: cap, say: '当前模型「' + cap.modelName + '」已自动激活：' + cap.floors + ' 层、' + cap.rooms + ' 间房、专业管网(' + cap.mepSystems.join('/') + ')。' }; },
+      /* ---- 建筑与运维资产统计域 MCP ---- */
+      query_room_stats: async a => execAssetTool('query_room_stats', a || {}),
+      query_furniture_stats: async a => execAssetTool('query_furniture_stats', a || {}),
+      query_equipment_stats: async a => execAssetTool('query_equipment_stats', a || {}),
+      query_mep_stats: async a => execAssetTool('query_mep_stats', a || {}),
+      query_building_summary: async a => execAssetTool('query_building_summary', a || {}),
       undo_last: () => runTool({ act: 'undo', text: '' })
     });
   }
 
+  function highlightAssetRooms(rooms, floorHint, color) {
+    if (!rooms || !rooms.length) return;
+    let targetFloor = floorHint ? Number(floorHint) : 0;
+    if (!targetFloor) {
+      const cnt = {};
+      rooms.forEach(r => { cnt[r.floor] = (cnt[r.floor] || 0) + 1; });
+      const best = Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0];
+      targetFloor = best ? Number(best) : 0;
+    }
+    const showList = targetFloor ? rooms.filter(r => r.floor === targetFloor) : rooms;
+    if (targetFloor) S.setFocus(targetFloor, false);
+    S.highlightRooms(showList.length ? showList : rooms, color || 0x10b981);
+  }
+
+  function execAssetTool(toolName, rawArgs) {
+    const AS = window.BIM.assets;
+    if (!AS) return { ok: false, say: '资产统计模块未就绪' };
+    const A = window.BIM.agent;
+    const args = Object.assign({}, rawArgs || {});
+    const rawTxt = String(ST.lastUserText || '');
+    const explicitAll = args.scope === 'all' || /整栋|全楼|全部|总共|所有楼层|全院|整幢/.test(rawTxt);
+    const hasExplicitTarget = !!(args.floor || args.room);
+
+    if (hasExplicitTarget) {
+      if (args.floor && A && A.mem && A.mem.ctx) A.mem.ctx.floor = Number(args.floor);
+    } else if (explicitAll) {
+      args.floor = 0;
+      if (A && A.mem && A.mem.ctx) A.mem.ctx.floor = null;
+    } else {
+      // 未明说楼层也未明说「整栋楼」：优先沿用上轮楼层上下文；若无上下文则追问范围，不擅自按整栋楼回答！
+      const ctxFl = (A && A.mem && A.mem.ctx && A.mem.ctx.floor) ? Number(A.mem.ctx.floor) : 0;
+      if (ctxFl > 0) {
+        args.floor = ctxFl;
+        args._inheritedFloor = true;
+      } else {
+        const targetLabel = args.item ? ('「' + args.item + '」')
+          : (args.keyword ? ('「' + args.keyword + '」')
+          : (toolName === 'query_equipment_stats' ? '设备'
+          : (toolName === 'query_mep_stats' ? '机电管线与阀门'
+          : (toolName === 'query_room_stats' ? '房间' : '资产'))));
+        if (A && A.mem) {
+          A.mem.clarify = { intent: 'asset_scope', toolName: toolName, args: Object.assign({}, args), targetLabel: targetLabel };
+        }
+        const ask = '请问您要统计哪个范围的' + targetLabel + '？（整栋楼，还是指定某一层？）';
+        lastSay = ask; lastHtml = ''; lastData = { need_clarify: true };
+        if (loopQuiet) sayBuf.push(ask);
+        else ai(ask);
+        chips([
+          { label: '整栋楼（1~5F）', fn: () => execAssetTool(toolName, Object.assign({}, args, { floor: 0, scope: 'all' })) },
+          { label: '1楼', fn: () => execAssetTool(toolName, Object.assign({}, args, { floor: 1, scope: 'floor' })) },
+          { label: '2楼', fn: () => execAssetTool(toolName, Object.assign({}, args, { floor: 2, scope: 'floor' })) },
+          { label: '3楼', fn: () => execAssetTool(toolName, Object.assign({}, args, { floor: 3, scope: 'floor' })) },
+          { label: '4楼', fn: () => execAssetTool(toolName, Object.assign({}, args, { floor: 4, scope: 'floor' })) },
+          { label: '5楼', fn: () => execAssetTool(toolName, Object.assign({}, args, { floor: 5, scope: 'floor' })) }
+        ]);
+        return { ok: true, need_clarify: true, say: ask };
+      }
+    }
+
+    const pro = isPro();
+    let data = null, say = '', html = '';
+    if (toolName === 'query_room_stats') {
+      data = AS.roomStats(args);
+      if (data.rooms && data.rooms.length) highlightAssetRooms(data.rooms, args.floor, 0x10b981);
+      const scope = (args.floor ? args.floor + '楼' : '整栋楼') + (args.keyword ? '「' + args.keyword + '」相关房间' : '房间');
+      if (!pro) {
+        const list = data.rooms.slice(0, 6).map(r => r.num).join('、') + (data.rooms.length > 6 ? ' 等' : '');
+        say = scope + '共 ' + data.count + ' 间（' + data.totalArea + ' m²）' + (data.count ? '：' + list : '') + '。';
+      } else {
+        const flStr = Object.keys(data.byFloor).map(k => k + ' ' + data.byFloor[k] + '间').join(' / ');
+        const useStr = data.byUse.slice(0, 8).map(u => u.use + ' ' + u.count + '间').join('、');
+        say = scope + '共 ' + data.count + ' 间，累计建筑面积 ' + data.totalArea + ' m²。';
+        html = '<div class="res ok"><div class="res-top"><span class="k">' + data.count + ' 间</span><span class="kl">' + data.totalArea + ' m²</span><span class="tag">资产统计 · 专业版</span></div>' +
+          '<div class="res-adv"><s>·</s> <b>校验逻辑</b>：按 IfcSpace 实体空间台账实时聚合。<br>' +
+          '<s>·</s> <b>楼层分布</b>：' + (flStr || '无') + '<br>' +
+          '<s>·</s> <b>科室构成</b>：' + (useStr || '无') + '<br>' +
+          '<s>·</s> <b>涉及房间</b>：' + (data.roomNums.slice(0, 12).join('、') + (data.roomNums.length > 12 ? ' 等' : '')) + '</div></div>';
+      }
+    } else if (toolName === 'query_furniture_stats') {
+      data = AS.furnitureStats(args);
+      if (data.rooms && data.rooms.length) highlightAssetRooms(data.rooms, args.floor, 0x2563eb);
+      const scope = (args.floor ? args.floor + '楼' : '整栋楼') + (args.room ? args.room + '室' : '') + (args.item ? '「' + args.item + '」' : '室内家具与固定设施');
+      if (!pro) {
+        say = scope + '共 ' + data.total + ' 件（' + data.rooms.length + ' 间房，地板已高亮）。';
+      } else {
+        const bd = data.breakdown.slice(0, 10).map(x => x.type + ' ×' + x.count).join('、');
+        const rd = data.roomDetails.slice(0, 10).map(x => x.num + ' ' + x.use + '(' + x.count + '件)').join('、');
+        say = scope + '实测建模总量 ' + data.total + ' 件，覆盖 ' + data.rooms.length + ' 间房间。';
+        html = '<div class="res ok"><div class="res-top"><span class="k">' + data.total + ' 件</span><span class="kl">' + data.rooms.length + ' 间房</span><span class="tag">设施盘点 · 专业版</span></div>' +
+          '<div class="res-adv"><s>·</s> <b>校验逻辑</b>：基于 3D 室内精装与固定设施几何台账逐房统计。<br>' +
+          '<s>·</s> <b>分类明细</b>：' + (bd || '无') + '<br>' +
+          '<s>·</s> <b>重点分布</b>：' + (rd || '无') + '</div></div>';
+      }
+    } else if (toolName === 'query_equipment_stats') {
+      data = AS.equipmentStats(args);
+      if (data.rooms && data.rooms.length) highlightAssetRooms(data.rooms, args.floor, 0x0ea5e9);
+      const cats = Object.keys(data.libraryByCategory).map(c => c + '(' + data.libraryByCategory[c].length + '种)').join('、');
+      if (!pro) {
+        say = '医疗设备库 ' + data.libraryCount + ' 种，固定设备 ' + data.fixedEquipmentCount + ' 套，已放置 ' + data.placedCount + ' 台。';
+      } else {
+        const libRows = Object.keys(data.libraryByCategory).map(c => '<s>·</s> <b>' + c + '</b>：' + data.libraryByCategory[c].join('、')).join('<br>');
+        const fixStr = data.fixedByType.slice(0, 8).map(x => x.type + ' ×' + x.count).join('、');
+        say = '设备资产台账统计完成：标准库 ' + data.libraryCount + ' 种、固定专业设备 ' + data.fixedEquipmentCount + ' 套、动态落位 ' + data.placedCount + ' 台。';
+        html = '<div class="res ok"><div class="res-top"><span class="k">' + data.libraryCount + ' 种</span><span class="kl">固定 ' + data.fixedEquipmentCount + ' / 已放 ' + data.placedCount + '</span><span class="tag">设备台账 · 专业版</span></div>' +
+          '<div class="res-adv">' + libRows + '<br><s>·</s> <b>室内固定专业设备</b>：' + (fixStr || '无') + '</div></div>';
+      }
+    } else if (toolName === 'query_mep_stats') {
+      data = AS.mepStats(args);
+      const sysStr = Object.keys(data.bySystem).map(k => {
+        const s = data.bySystem[k];
+        return s.name + '(管' + s.ducts + '段/阀' + s.valves + '只)';
+      }).join('、');
+      if (!pro) {
+        say = (args.floor ? args.floor + '楼' : '全楼') + '管线 ' + data.ductCount + ' 段、阀门 ' + data.valveCount + ' 只、强电回路 ' + data.circuitCount + ' 路。';
+      } else {
+        say = (args.floor ? args.floor + '楼' : '全楼') + '四专业机电与强电资产盘点完成。';
+        html = '<div class="res ok"><div class="res-top"><span class="k">' + data.ductCount + ' 段</span><span class="kl">' + data.valveCount + ' 阀 · ' + data.circuitCount + ' 回路</span><span class="tag">机电台账 · 专业版</span></div>' +
+          '<div class="res-adv"><s>·</s> <b>专业分布</b>：' + sysStr + '<br>' +
+          '<s>·</s> <b>阀门状态</b>：开启 ' + data.openValves + ' 只，关闭 ' + data.closedValves + ' 只<br>' +
+          '<s>·</s> <b>强电系统</b>：配电箱 ' + data.panelCount + ' 台，分路回路 ' + data.circuitCount + ' 路（位于各层强电配电间）。</div></div>';
+      }
+    } else {
+      data = AS.buildingSummary(args);
+      if (!pro) {
+        say = '共 ' + data.floors + ' 层 ' + data.rooms + ' 间房（' + data.totalArea + ' m²）、设施 ' + data.furnitureTotal + ' 件、设备库 ' + data.equipmentLibraryCount + ' 种、管线 ' + data.ducts + ' 段、阀门 ' + data.valves + ' 只。';
+      } else {
+        const topF = data.topFurniture.map(x => x.type + ' ×' + x.count).join('、');
+        say = '「' + data.buildingName + '」全专业 BIM 运维资产总览已汇总。';
+        html = '<div class="res ok"><div class="res-top"><span class="k">' + data.rooms + ' 间</span><span class="kl">' + data.totalArea + ' m²</span><span class="tag">全楼台账 · 专业版</span></div>' +
+          '<div class="res-adv"><s>·</s> <b>建筑与结构</b>：' + data.floors + ' 层，门 ' + data.doors + ' 樘、窗 ' + data.windows + ' 樘、框架柱 ' + data.columns + ' 根、框架梁 ' + data.beams + ' 根<br>' +
+          '<s>·</s> <b>室内资产</b>：共 ' + data.furnitureTotal + ' 件（主要：' + topF + '）<br>' +
+          '<s>·</s> <b>设备与机电</b>：设备库 ' + data.equipmentLibraryCount + ' 种（固定 ' + data.fixedEquipmentCount + ' 套 / 动态 ' + data.placedEquipmentCount + ' 台），管线 ' + data.ducts + ' 段，阀门 ' + data.valves + ' 只，配电箱 ' + data.panels + ' 台 / 回路 ' + data.circuits + ' 路。</div></div>';
+      }
+    }
+    lastSay = say;
+    lastHtml = html;
+    lastData = data;
+    if (loopQuiet) sayBuf.push(say);
+    else ai(say, html || null, true);
+    if (args.floor) {
+      chips([{ label: '查整栋楼', fn: () => send('整栋楼有多少资产') }]);
+    }
+    return { ok: true, say: say, data: data };
+  }
+
+
+  function tryAmbiguousActionClarify(text, A) {
+    const s = String(text || '').trim();
+    const hasRoom = /[1-5]\d{2}[A-Za-z]?|这间|这里|当前房|该房|刚才那间/.test(s);
+    const hasFloor = /[1-5一二三四五]\s*[楼层Ff]/.test(s);
+    const fl = (A && A.mem && A.mem.ctx && A.mem.ctx.floor) || (S.focus > 0 ? S.focus : 4);
+    const flRooms = (M.rooms || []).filter(r => r.floor === fl && r.zone !== 'corr' && r.zone !== 'core').slice(0, 4);
+
+    if (/^(请|帮我|给我)?\s*(开个门|开门|加个门|新增一?扇门)$/.test(s) && !hasRoom) {
+      if (A && A.mem) A.mem.clarify = { intent: 'need_target', act: 'door' };
+      ai('请问要在哪一间房开门？（当前参考 ' + fl + 'F，可直接点击或回复房号）');
+      chips(flRooms.map(r => ({ label: r.num + ' ' + (r.use || '').slice(0, 6), fn: () => send('在' + r.num + '室开个门') })));
+      return true;
+    }
+    if (/^(请|帮我|给我)?\s*(开个窗|开窗|加个窗|新增一?扇窗)$/.test(s) && !hasRoom) {
+      if (A && A.mem) A.mem.clarify = { intent: 'need_target', act: 'window' };
+      ai('请问要在哪一间房开窗？（请选择带外墙的房间或回复房号）');
+      chips(flRooms.map(r => ({ label: r.num + ' ' + (r.use || '').slice(0, 6), fn: () => send('在' + r.num + '室开个窗') })));
+      return true;
+    }
+    if (/^(请|帮我|给我)?\s*(放个设备|放设备|摆个设备|加台设备)$/.test(s) && !hasRoom) {
+      ai('请问要放置哪款医院设备？可点击下方设备或从右侧设备库挑选：');
+      chips((M.equipmentLibrary || []).slice(0, 4).map(e => ({ label: e.name, fn: () => { ST.device = e; send('把' + e.name + '放到' + (flRooms[0] ? flRooms[0].num : '102') + '室'); } })));
+      openEquip();
+      return true;
+    }
+    if (/^(请|帮我|给我)?\s*(关个阀|关阀门|开阀门|关掉阀门|打开阀门)$/.test(s) && !hasRoom && !hasFloor) {
+      const actW = /开/.test(s) ? '打开' : '关闭';
+      ai('请问要' + actW + fl + 'F 哪个专业的总阀？');
+      chips([
+        { label: fl + 'F 新风总阀', fn: () => send(actW + fl + '楼新风总阀') },
+        { label: fl + 'F 给水总阀', fn: () => send(actW + fl + '楼给水总阀') },
+        { label: fl + 'F 医用气体总阀', fn: () => send(actW + fl + '楼医用气体总阀') }
+      ]);
+      return true;
+    }
+    if (/^(请|帮我|给我)?\s*(拆墙|拆面墙|打通|打通房间|打个洞)$/.test(s) && !hasRoom) {
+      if (A && A.mem) A.mem.clarify = { intent: 'need_target', act: 'passage' };
+      ai('请问要打通哪两间相邻房间？');
+      const r0 = flRooms[0], r1 = flRooms[1], r2 = flRooms[2], r3 = flRooms[3];
+      const cs = [];
+      if (r0 && r1) cs.push({ label: '打通 ' + r0.num + ' 与 ' + r1.num, fn: () => send('把' + r0.num + '和' + r1.num + '打通') });
+      if (r2 && r3) cs.push({ label: '打通 ' + r2.num + ' 与 ' + r3.num, fn: () => send('把' + r2.num + '和' + r3.num + '打通') });
+      if (cs.length) chips(cs);
+      return true;
+    }
+    if (/^(请|帮我|给我)?\s*(改门|改门尺寸|拓门|改窗|改窗尺寸)$/.test(s) && !hasRoom && !ST.selOpening) {
+      const isW = /窗/.test(s);
+      if (A && A.mem) A.mem.clarify = { intent: 'need_target', act: isW ? 'winsize' : 'doorsize' };
+      ai('请问要修改哪一间房的' + (isW ? '窗户' : '门洞') + '尺寸？');
+      chips(flRooms.map(r => ({ label: r.num + ' ' + (r.use || '').slice(0, 6), fn: () => send('把' + r.num + '室的' + (isW ? '窗改宽到2.2米' : '门拓宽到1.5米')) })));
+      return true;
+    }
+    return false;
+  }
+
+  async function tryAssetStatsQuery(text) {
+    const s = String(text || '').trim();
+    if (/影响|关掉|关闭|断开|停电|打开|合闸|开启|开关|空开|电闸|阀门/.test(s)) return false;
+    if (!/(多少|几间|几个|几把|几张|几台|哪些|统计|盘点|清单|总数|汇总|台账|共有)/.test(s)) return false;
+    const flM = /([1-5一二三四五])\s*[楼层Ff]/.exec(s);
+    const flMap = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5 };
+    const floor = flM ? (flMap[flM[1]] || Number(flM[1]) || 0) : 0;
+    const scope = /整栋|全楼|全部|总共|所有楼层|全院|整幢/.test(s) ? 'all' : (floor ? 'floor' : '');
+    if (/总览|全楼资产|整栋.*汇总|资产台账|全专业统计/.test(s)) {
+      execAssetTool('query_building_summary', { floor, scope });
+      return true;
+    }
+    if (/椅子|座椅|工位|办公桌|病床|手术床|监护床|床位|沙发|柜子|会议桌|绿植|盆栽|消火栓|冰箱|家具|室内设施/.test(s)) {
+      const m = /(椅子|座椅|工位|办公桌|住院病床|监护病床|手术床|病床|床|沙发|柜子|会议桌|绿植|消火栓|冰箱)/.exec(s);
+      execAssetTool('query_furniture_stats', { floor, scope, item: m ? m[1] : '' });
+      return true;
+    }
+    if (/管线|风管|水管|医气|阀门|回路|配电箱|强电/.test(s) && /多少|统计|几个|几只|几路|清单/.test(s)) {
+      execAssetTool('query_mep_stats', { floor, scope });
+      return true;
+    }
+    if (/设备|仪器|医疗设备|大型设备/.test(s) && /多少|哪些|种类|类型|清单|统计|几种|几台/.test(s)) {
+      execAssetTool('query_equipment_stats', { floor, scope });
+      return true;
+    }
+    if (/房间|办公室|病房|手术室|icu|重症|诊室|机房|楼梯|卫生间|走廊|药房|影像|科室/i.test(s)) {
+      const kwM = /(办公室|病房|手术室|ICU|重症|诊室|机房|配电间|弱电间|楼梯间|卫生间|走廊|药房|影像)/i.exec(s);
+      execAssetTool('query_room_stats', { floor, scope, keyword: kwM ? kwM[1] : '' });
+      return true;
+    }
+    return false;
+  }
+
+
+  /* 管线用途图层切换条：按用途区分（暖通/给排水/医气/弱电/强电照明/插座/动力） */
+  function showMepLayerBar(show, activeKey) {
+    // 已合并至统一管线图层浮窗 pipePop，避免双浮窗重叠冲突
+    if (pipePop && activeKey) {
+      pipePop.querySelectorAll('[data-sys]').forEach(b => b.classList.toggle('on', b.dataset.sys === activeKey));
+    }
+    return;
+    let bar = document.getElementById('mepLayerBar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'mepLayerBar';
+      bar.hidden = true;
+      const layers = [
+        { k: 'all', label: '全部管线' },
+        { k: 'hvac', label: '暖通新风' },
+        { k: 'water', label: '给排水' },
+        { k: 'medgas', label: '医用气体' },
+        { k: 'weak', label: '弱电桥架' },
+        { k: 'light', label: '强电·照明' },
+        { k: 'socket', label: '强电·插座' },
+        { k: 'power', label: '强电·动力' }
+      ];
+      bar.innerHTML = layers.map(l => '<button data-layer="' + l.k + '">' + l.label + '</button>').join('');
+      bar.querySelectorAll('button').forEach(btn => {
+        btn.onclick = () => applyMepLayer(btn.dataset.layer);
+      });
+      const stage = document.getElementById('stage') || document.body;
+      stage.appendChild(bar);
+    }
+    bar.hidden = !show;
+    if (activeKey) {
+      bar.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.layer === activeKey));
+    }
+  }
+
+  function applyMepLayer(key) {
+    showMepLayerBar(true, key);
+    if (key === 'all') {
+      S.focusMepSystem && S.focusMepSystem(null, []);
+      S.setConduitKindFilter && S.setConduitKindFilter(null);
+      S.showConduits(true);
+      toast('已显示全部用途管线图层');
+    } else if (['hvac', 'water', 'medgas', 'weak'].indexOf(key) >= 0) {
+      S.showConduits(false);
+      S.focusMepSystem && S.focusMepSystem(key, []);
+      const nm = { hvac: '暖通新风', water: '医用给排水', medgas: '医用气体', weak: '弱电智能化桥架' }[key];
+      toast('已切换管线图层：' + nm);
+    } else if (['light', 'socket', 'power'].indexOf(key) >= 0) {
+      S.focusMepSystem && S.focusMepSystem('elec', []);
+      S.setConduitKindFilter && S.setConduitKindFilter(key);
+      const nm = { light: '强电照明回路', socket: '强电插座回路', power: '强电动力回路' }[key];
+      toast('已切换强电用途图层：' + nm);
+    }
+  }
+
   window.BIM.app = {
+    getViewMode: () => VIEW_MODE,
+    showMepLayerBar: showMepLayerBar,
+    applyMepLayer: applyMepLayer,
+    setViewMode: setViewMode,
+    showFeasibleRooms: showFeasibleRooms,
     state: ST, model: () => M, send: send, impact: v => valveImpact(v), tools: () => (window.BIM.mcp || {}).tools,
     /* 调试/自动化用的直入口：绕开对话，直接落一个位置、直接改门 */
     placeAt: (room, dev, x, y, ob) => commitPlaceAt(room, dev, x, y, ob),

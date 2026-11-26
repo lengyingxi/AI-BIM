@@ -113,16 +113,23 @@
     lastResult: null,   // 最近一次结构校核结果
     /* 最近一次打通/拆墙：之后用户说"放中间""这块板"要落到这两间的合并板上 */
     lastPassage: null,
-    lastOpening: null   // 最近一次动过的门窗（改尺寸/挪位/拆掉）
+    lastOpening: null,  // 最近一次动过的门窗（改尺寸/挪位/拆掉）
+    summary: '',        // 超出滑窗轮次时的压缩上下文记忆摘要
+    clarify: null       // 多级澄清挂起状态：{ intent, prompt, options, slots, level }
   };
   A.resetMem = function () {
     A.mem.turns = []; A.mem.ctx = { floor: null, room: null, device: null, pref: null, side: null };
     A.mem.lastPlaced = null; A.mem.placed = []; A.mem.lastDoor = null; A.mem.lastValve = null; A.mem.lastResult = null;
-    A.mem.lastPassage = null; A.mem.lastOpening = null;
+    A.mem.lastPassage = null; A.mem.lastOpening = null; A.mem.summary = ""; A.mem.clarify = null;
   };
   function remember(role, text) {
-    A.mem.turns.push({ role: role, text: String(text).slice(0, 200) });
-    if (A.mem.turns.length > 16) A.mem.turns.splice(0, A.mem.turns.length - 16);
+    A.mem.turns.push({ role: role, text: String(text).slice(0, 240) });
+    if (A.mem.turns.length > 16) {
+      const dropped = A.mem.turns.splice(0, A.mem.turns.length - 12);
+      const digest = dropped.map(t => (t.role === 'user' ? '问:' : '答:') + t.text.slice(0, 48)).join('；');
+      A.mem.summary = (A.mem.summary ? A.mem.summary + ' | ' : '') + digest;
+      if (A.mem.summary.length > 520) A.mem.summary = A.mem.summary.slice(-520);
+    }
   }
   A.remember = remember;
 
@@ -431,7 +438,11 @@
         return;
       }
       // 挪一下（不重新算承重，只移动）
-      if (p.intent === 'move' && !/放到|摆到|装到/.test(part)) {
+      if (p.intent === 'conduitsview') {
+        steps.push({ act: 'conduitsview', text: part, scope: p.scope || 'floor', floor: p.floor || null });
+        return;
+      }
+      if ((p.intent === 'move' || /搬到|搬回|搬去|移到|挪到/.test(part)) && !/放到|摆到|装到/.test(part)) {
         steps.push({
           act: 'move', text: part,
           dir: p.dir || null, dist: p.dist || null,
@@ -442,6 +453,10 @@
       }
 
       // 打通 / 拆墙
+      if (p.intent === 'recalc') {
+        steps.push({ act: 'recalc', text: part, room: p.room ? p.room.num : null });
+        return;
+      }
       if (p.intent === 'passage') {
         steps.push({
           act: 'passage', text: part,
@@ -473,6 +488,7 @@
 
       if (p.intent === 'valve') act = 'valve';
       else if (p.intent === 'window') act = 'window';
+      else if (p.intent === 'doorcheck') { steps.push({ act: 'doorcheck', text: part, room: p.room ? p.room.num : null, floor: p.floor || null }); return; }
       else if (p.intent === 'door') act = 'door';
       else if (p.intent === 'place') act = 'place';
       else if (p.intent === 'view') act = 'view';
@@ -788,9 +804,17 @@
   }
 
   /* 对话消息：系统提示 + 最近几轮 + 这句 */
+  function viewModePrompt() {
+    const isPro = window.BIM && window.BIM.app && window.BIM.app.getViewMode && window.BIM.app.getViewMode() === 'pro';
+    return isPro
+      ? '【回答模式：专业版（工程与维修人员）】必须给出清晰的校验逻辑（结构/荷载安全系数、板厚跨度、管径/阀门/回路参数或中国国标规范条文）及明确的工程建议结论。'
+      : '【回答模式：普通版（极简结论）】严格控制在 1 句话（不超过 35 字）内，只给核心结论或房号列表，禁止解释过程、禁止重复罗列、禁止任何技术参数。';
+  }
   function buildMsgs(text, sys) {
-    const msgs = [{ role: 'system', content: (sys || SYS) + '\n\n【场景】\n' + sceneDigest() }];
-    const hist = A.mem.turns.slice(-8);
+    const memSum = A.mem.summary ? ('\n\n【早期对话记忆摘要】\n' + A.mem.summary) : '';
+    const clar = A.mem.clarify ? ('\n\n【待澄清状态】' + JSON.stringify(A.mem.clarify)) : '';
+    const msgs = [{ role: 'system', content: (sys || SYS) + '\n\n' + viewModePrompt() + '\n\n【场景】\n' + sceneDigest() + memSum + clar }];
+    const hist = A.mem.turns.slice(-10);
     // plan() 已经把这句话写进 turns 了，这里去掉尾巴上那条同样的，否则模型会看到两遍
     if (hist.length && hist[hist.length - 1].role === 'user' && hist[hist.length - 1].text === text) hist.pop();
     hist.forEach(t => msgs.push({ role: t.role === 'ai' ? 'assistant' : 'user', content: t.text }));
@@ -802,17 +826,25 @@
      让模型直接选工具、填参数，比让它手写一段 JSON 步骤稳得多：
      工具名不会写错，参数有 schema 约束，也就不会出现"听懂了但没执行"。 */
   const TOOL_SYS_HEAD = [
-    '你是 AIbim 运维系统的现场助手，在一个三维 BIM 模型上帮用户干活。',
-    '凡是能操作模型的（放/删/改/换/挪设备、开门/改门/挪门/拆门、切视角、聚焦、关阀门、撤回），必须调用对应工具，不要只回文字。',
+    '你是「韧性医院」智能运维系统的现场助手，在一个三维 BIM 模型上帮用户干活。',
+    '凡是能操作模型或查询运维资产统计的（放/删/改/换/挪设备、开门窗、切视角、关阀门、查房间数/办公室数/椅子病床数/医疗设备种类与数量/管网统计），必须调用对应 MCP 工具，不要凭空猜测数字。',
     '能一次调多个就并行调；用户说了房间号就用他的，没说就沿用上下文。',
     '不能操作的问题（解释、建议、为什么）直接用一句口语回答，不要再调工具。',
     '回答用中文，简短，不要提工具名、参数、JSON。',
     '设备名对不上时选最接近的那台（"水冷机组"→"风冷冷水机组"），不要反问。',
+    '【意图不明或缺少参数必须先反问并给选项】当用户只说「开个门」「开个窗」「放个设备」「关个阀」「拆墙」「改尺寸」等缺少目标房间/设备/管路类型的模糊指令时，严禁调用 list_scene 倾倒全楼清单！必须简短反问缺失条件并给出 3~4 个具体选项等待用户确认。',
+    '【多轮楼层上下文与范围澄清】上一轮提到楼层（如4楼）时，下一轮问资产/房间/家具数量必须沿用该楼层（传 floor=4）；若既无楼层上下文且用户未明说「整栋楼/全楼」，不要擅自传 scope=all，让系统或你追问统计范围（整栋楼或具体楼层）。',
     '【放还是搬】"把空压机放到 203"=新放一台（place_equipment）；"把这个/它/刚才那台放到 203"=搬走已有那台（move_equipment）。结果差一台设备，别混。',
+    '【严禁同轮重复放置】本轮只要已经调用过一次 place_equipment 放好设备，哪怕返回结果提示超重、撞家具或门偏小，也绝不允许再次调用 place_equipment 放第二台；如需调位置或换房间必须用 move_equipment，或直接汇报结论并结束本轮。',
     '【多轮】工具调完会立刻把执行结果回给你（ok/安全系数/两侧余量/候选位置都在里面）。',
     '每拿到一次结果就判断一次：成了就收尾；没成（ok 为 false 或结果里说放不下、撞了、搬不进来）就换方案再调一次——',
-    '例如换房间、换方位、把设备改小、拓门、先挪走挡道的。最多 4 轮，别原地重试同一个调用。',
-    '【收尾】最后一次不要再调工具，用一两句口语把"改了什么、结果怎样（真实数字）、还有什么要注意"讲完。'
+    '例如换房间、换方位、拓宽可行门洞、先挪走挡道的（严禁建议缩小或修改设备物理尺寸，真实医疗设备不允许改小）。最多 4 轮，别原地重试同一个调用。',
+    '【多级提问澄清】遇到拿不准的请求（如未指明房间、未指明水阀/医用气阀/风阀、或存在多种改造方案），不要盲目执行，先用1~2句简短追问确认关键信息，结合上下文记忆待用户补充后再执行。',
+    '【严格执行中国建筑与消防规范】改造门窗或拆墙时必须遵守 GB 50016、GB 55037、GB 51039、GBZ 130、GB 50352；凡涉及规范禁止或尺寸不达标的操作，一律直接拒绝（不允许）并给出规范条文与定量整改指引，严禁妥协放行或说「先记一笔」「可以先改」，结论绝不出现「可以」。',
+    '【收尾】最后一次不要再调工具，按当前回答模式（普通版/专业版）讲清结论与关键关联。',
+    '【显示与语音严格分离（必做）】每次最终文字回复末尾必须附带 <voice>...</voice> 标签，且语音稿绝不能照抄正文：',
+    '- 正文给界面看：写清完整参数、门洞尺寸、安全系数与房间清单；',
+    '- <voice>...</voice> 给语音播报：只用 1 句 18~34 字的真人工程师口语直奔重点（结论 + 下一步建议），不念门编号/尺寸/规范号，房号写中文逐位读法。例如：<voice>四零九和四一三打通后楼板仍超重，建议直接改放到一零五室。</voice>'
   ].join('\n');
 
   /* 工具的用法说明放在 mcp.js 里，和 schema 一起维护；这里拼进去 */
@@ -820,6 +852,38 @@
     const g = window.BIM.mcp && window.BIM.mcp.guide;
     return g ? TOOL_SYS_HEAD + '\n' + g : TOOL_SYS_HEAD;
   }
+
+  /* 将大模型返回的「显示文本」与「<voice>语音稿</voice>」干净拆开 */
+  function splitVoice(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return { display: '', voice: '' };
+    let voice = '';
+    const display = s
+      .replace(/<voice>([\s\S]*?)<\/voice>/gi, (_, v) => { voice = String(v || '').trim(); return ''; })
+      .replace(/\[VOICE\]([\s\S]*?)\[\/VOICE\]/gi, (_, v) => { if (!voice) voice = String(v || '').trim(); return ''; })
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return { display: display || voice, voice: voice };
+  }
+  A.splitVoice = splitVoice;
+
+  /* 语音专用大模型提炼：当本地操作/快捷按钮没有大模型 <voice> 稿时，用轻量单次请求让大模型提炼 1 句抓重点的真人语音 */
+  const VOICE_SYS = '你是「韧性医院」BIM运维现场助手的语音播报员。请把用户提供的系统回执浓缩成 1 句极简、自然、有真人语感的口语汇报（严格控制在 18~34 个汉字）：只讲最核心的结论（能不能放/承重够不够/影响了谁）和下一步建议，绝不照抄原文，绝不念门编号（如M1222）、规范号、尺寸明细或一长串房间号；房号必须写成中文逐位读法（如四零九、一零五）。只输出这 1 句纯口语，不要任何标签或解释。';
+  A.voiceSummary = async function (displayText) {
+    const clean = String(displayText || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!clean || !A.cfg || !A.cfg.on) return '';
+    try {
+      const r = await post([
+        { role: 'system', content: VOICE_SYS },
+        { role: 'user', content: clean.slice(0, 360) }
+      ], { json: false, maxTokens: 64, timeout: 2200 });
+      if (r && r.ok && r.raw) {
+        const out = splitVoice(r.raw).display.replace(/^[「“"']|[」”"']$/g, '').trim();
+        if (out && out.length >= 4 && out.length <= 80) return out;
+      }
+    } catch (e) { }
+    return '';
+  };
 
   function parseArgs(raw) {
     if (raw == null) return {};
@@ -1013,7 +1077,7 @@
 
       const tcs = (r.calls || []).filter(tc => (tc.function || tc).name);
       if (!tcs.length) {
-        return { ok: true, reply: String(r.raw || '').trim(), trace: trace, calls: calls, rounds: round + 1 };
+        const sv = splitVoice(r.raw); return { ok: true, reply: sv.display, voice: sv.voice, trace: trace, calls: calls, rounds: round + 1 };
       }
 
       // 模型这一轮的 tool_calls 必须原样回填，后面才接得上 tool 结果

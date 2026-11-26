@@ -456,13 +456,23 @@
     const hasConduit = /线管|暗管|预埋管|穿线管/.test(t)
       || /(墙里|墙内|墙中|墙里面).{0,8}(管|线|电缆|槽)/.test(t);
 
-    if (winMove) out.intent = 'winmove';           // 挪窗优先于开窗：句子里已经带位移动作了
+    const hasRecalc = /(重新计算|重算|复核|校核|算一下|再算|查看|看看).{0,12}(安全系数|承载|承重|荷载|K值|大板)/.test(t)
+      || /(打通后|合并后|拓门后).{0,10}(安全系数|承载|承重|荷载|K值)/.test(t)
+      || (/安全系数/.test(t) && !/放到|摆到|装到|搬到|移到/.test(t));
+
+    if (hasRecalc) out.intent = 'recalc';          // 重新计算安全系数优先于打通关键词
+    else if (winMove) out.intent = 'winmove';      // 挪窗优先于开窗：句子里已经带位移动作了
     else if (hasPassage) out.intent = 'passage';   // 打通/拆墙优先于开门
+    else if (/(查看|看看|看|显示|打开|开启|收起|关闭|隐藏|取消).{0,6}(?:全楼|全部|[1-5一二三四五][楼层Ff])?管线/.test(t)) {
+      out.intent = 'conduitsview';
+      out.scope = /收起|关闭|隐藏|取消/.test(t) ? 'off' : (/全楼|全部|整栋/.test(t) ? 'all' : 'floor');
+    }
     else if (hasConduit && !hasDoor) out.intent = 'conduits';
     else if (hasCircuit) out.intent = 'circuit';
     else if (hasMove && !hasDoor && !hasWindow) out.intent = 'move';
     else if (hasWindow) out.intent = 'window';
     else if (hasValve && !hasDoor) out.intent = 'valve';
+    else if (hasDoor && (/(?:能不能|能否|可不可以|可以|能|允许).{0,6}(?:开门|开个门|开一扇门|新开门|加门|加个门)/.test(t) || /(?:开门|开个门|开一扇门|加门).{0,4}(?:吗|么|\?|？|行不行)/.test(t))) out.intent = 'doorcheck';
     else if (hasDoor) out.intent = 'door';
     else if (hasClear) out.intent = 'clearance';
     else if (hasPlace) out.intent = 'place';

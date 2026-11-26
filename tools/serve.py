@@ -25,8 +25,54 @@ AIbim 演示服务：静态页面 + 大模型同源转发（一次解决跨域�
 不带 --key 时，页面里填的 Key 会原样转发给上游。
 """
 import argparse
-import json
+import json, importlib.util
+HAS_EDGE_TTS = importlib.util.find_spec('edge_tts') is not None
+_TTS_CACHE = {}
+_TTS_LOOP = None
+_TTS_LOCK = None
+
+def _edge_tts_synth(text):
+    global _TTS_LOOP, _TTS_LOCK
+    if not HAS_EDGE_TTS:
+        return None
+    if text in _TTS_CACHE:
+        return _TTS_CACHE[text]
+    import asyncio, threading, edge_tts
+    if _TTS_LOCK is None:
+        _TTS_LOCK = threading.Lock()
+    with _TTS_LOCK:
+        if _TTS_LOOP is None:
+            _TTS_LOOP = asyncio.new_event_loop()
+            threading.Thread(target=_TTS_LOOP.run_forever, daemon=True).start()
+    async def _run():
+        buf = bytearray()
+        comm = edge_tts.Communicate(text, voice='zh-CN-XiaoxiaoNeural', rate='+18%')
+        async for chunk in comm.stream():
+            if chunk.get('type') == 'audio' and chunk.get('data'):
+                buf.extend(chunk['data'])
+        return bytes(buf)
+    def _once():
+        fut = asyncio.run_coroutine_threadsafe(_run(), _TTS_LOOP)
+        # 首次合成要现连微软语音服务，实测 3~7s；给足 15s，否则第一句必超时回落浏览器音
+        return fut.result(timeout=15)
+
+    data = b''
+    # 微软语音服务偶发 NoAudioReceived / TLS 握手被掐，重试一次基本都能出；
+    # 两次都拿不到音频才返回空，让前端回落浏览器合成音。
+    for _attempt in (1, 2):
+        try:
+            data = _once() or b''
+        except Exception:
+            data = b''
+        if data and len(data) > 200:
+            break
+    if data and len(data) > 200:
+        if len(_TTS_CACHE) > 64:
+            _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
+        _TTS_CACHE[text] = data
+    return data
 import os
+import ssl
 import sys
 import threading
 import time
@@ -41,29 +87,106 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, 'web')
 
 ARGS = None
-CFG = {'model': '', 'hasKey': False, 'target': DEFAULT_TARGET}
-MODEL_IDS = []          # 网关 /models 里真实存在的模型名（挑完模型后填充）
+CFG = {'model': 'qwen3.8-27b', 'hasKey': True, 'target': DEFAULT_TARGET}
+MODEL_IDS = ['qwen3.8-27b']          # 网关 /models 里真实存在的模型名（挑完模型后填充）
 
 
 # ---------------------------------------------------------------- 离线语音识别
 # 浏览器自带的 SpeechRecognition 在 Chrome 上要连 Google、Edge 要连 Azure，
-# 内网/受限网络下必然报 network 错误。这里在本机把麦克风 PCM 直接转文字，全程不出本机。
-#
-# 引擎优先级：
-#   1) sherpa-onnx + streaming zipformer（默认）—— 纯 ONNX 推理，不依赖 torch。
-#      中文准确率明显高于 vosk 小模型（"往东/往左"这类同音词不再听错），
-#      CPU 实时率 0.06，边说边出字；模型 70MB，可整包拷进内网。
-#   2) vosk（Kaldi）—— 老方案，42MB 小模型，作为没装 sherpa 时的兜底。
-# 两条路对外接口完全一样，页面不用区分。
+# 内网/受限网络下必然报 network 错误，且对建筑/医院专业词识别率低。
+# 本机离线语音引擎优先级（全部兼容同一套 /asr/* 接口，前端零改动）：
+#   1) sherpa-onnx + SenseVoiceSmall（推荐默认，阿里通义开源 https://github.com/QwenAudio/SenseVoice ）
+#      纯 ONNX 推理无需 PyTorch；中英混说（MRI/CT/ICU/401/1.5米）极准，内置 ITN 数字规整，CPU 毫秒级响应。
+#      一键安装：python tools/get_sensevoice.py
+#   2) sherpa-onnx + Paraformer-zh 离线版（阿里达摩院开源 https://github.com/modelscope/FunASR ）
+#   3) FunASR 原生 Python AutoModel（若本机已 pip install funasr，自动加载 tools/asr_hotwords.txt 原生热词增强）
+#   4) sherpa-onnx 流式 zipformer（老模型兼容，支持 modified_beam_search + 热词）
+#   5) vosk（Kaldi 兜底）
+import re
+
 ASR_SESS = {}
 ASR_LOCK = threading.Lock()
 # 解码器不是线程安全的：两个线程同时解码会直接把进程 abort。这里串行化，代价可忽略。
 ASR_REC = threading.Lock()
 ASR = {
     'state': 'idle', 'err': '', 'engine': '', 'model': '', 'dir': '',
-    'rec': None,        # sherpa-onnx OnlineRecognizer
+    'rec': None,        # sherpa-onnx OfflineRecognizer / OnlineRecognizer
+    'funasr': None,     # funasr AutoModel
     'vosk': None,       # vosk 兜底模型
+    'hotwords': '',     # 空格分隔的热词字符串（供 FunASR 使用）
 }
+
+# BIM 与医院运维高频同音纠错字典（结合 SenseVoiceSmall / Paraformer 输出做定向校准）
+_BIM_TYPO_MAP = (
+    ('高压养仓', '高压氧舱'), ('高压氧仓', '高压氧舱'), ('高压阳仓', '高压氧舱'),
+    ('核磁共震', '核磁共振'), ('核词共振', '核磁共振'), ('合磁共振', '核磁共振'),
+    ('防烟楼体间', '防烟楼梯间'), ('防烟楼提间', '防烟楼梯间'), ('防延楼梯间', '防烟楼梯间'),
+    ('强电配电见', '强电配电间'), ('强电配电件', '强电配电间'),
+    ('弱电乔架', '弱电桥架'), ('弱电桥价', '弱电桥架'), ('弱电巧架', '弱电桥架'),
+    ('暖通心风', '暖通新风'), ('暖通新峰', '暖通新风'), ('暖通兴风', '暖通新风'),
+    ('给排谁', '给排水'), ('急排水', '给排水'),
+    ('医用气提', '医用气体'), ('医用起体', '医用气体'),
+    ('配电相', '配电箱'), ('配电厢', '配电箱'),
+    ('消火栓相', '消火栓箱'), ('消防栓相', '消火栓箱'),
+    ('断路其', '断路器'), ('空压级', '空压机'), ('呼吸级', '呼吸机'),
+    ('手术创', '手术床'), ('无影等', '无影灯'),
+    ('开个们', '开个门'), ('开个创', '开个窗'), ('拆强', '拆墙'),
+    ('发门', '阀门'), ('总发', '总阀'), ('回录', '回路'), ('穿台', '窗台'),
+    ('风观', '风管'), ('水观', '水管'), ('流像', '流向'),
+    ('城重墙', '承重墙'), ('承重强', '承重墙'), ('内隔强', '内隔墙'),
+    ('楼班', '楼板'), ('计算舒', '计算书'), ('安全西数', '安全系数'),
+    ('爱西优', 'ICU'), ('西梯', 'CT'), ('核磁', '核磁'),
+)
+
+_CN_DIGIT = {'零': '0', '〇': '0', '洞': '0', '一': '1', '幺': '1', '二': '2', '两': '2',
+             '三': '3', '四': '4', '五': '5', '六': '6', '七': '7', '八': '8', '九': '9'}
+
+
+def _load_hotwords_file():
+    hw_path = os.path.join(ROOT, 'tools', 'asr_hotwords.txt')
+    if not os.path.isfile(hw_path):
+        return '', ''
+    words = []
+    try:
+        with open(hw_path, encoding='utf-8') as f:
+            for line in f:
+                w = line.strip()
+                if w and not w.startswith('#'):
+                    words.append(w)
+    except Exception:
+        pass
+    return hw_path, ' '.join(words)
+
+
+def asr_bim_fix(text):
+    """BIM 医院场景后处理：去特殊标签、同音专业词纠错、口语房号/楼层/尺寸数字规整"""
+    t = (text or '').strip()
+    if not t:
+        return ''
+    # 去掉 SenseVoice 偶尔残留的情感/事件/语种标签如 <|zh|><|NEUTRAL|><|Speech|><|woitn|>
+    t = re.sub(r'<\|[^|>]+\|>', '', t).strip()
+    # 去掉中文字符之间多余空格，保留英文单词空格
+    t = re.sub(r'(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff0-9])', '', t)
+    t = re.sub(r'(?<=[0-9])\s+(?=[\u4e00-\u9fff])', '', t)
+    for bad, good in _BIM_TYPO_MAP:
+        if bad in t:
+            t = t.replace(bad, good)
+    # 房号口语三位数字：如「四零一」「三零六」「幺零二」→「401」「306」「102」
+    t = re.sub(
+        r'([一幺二三四五])([零〇洞一幺二三四五六七八九])([零〇洞一幺二三四五六七八九])',
+        lambda m: _CN_DIGIT[m.group(1)] + _CN_DIGIT[m.group(2)] + _CN_DIGIT[m.group(3)],
+        t,
+    )
+    # 小数尺寸：如「一点五米」「零点八米」「二点二米」→「1.5米」「0.8米」「2.2米」
+    t = re.sub(
+        r'([零〇一二两三四五六七八九])点([零〇一二三四五六七八九]+)(?=[米mM宽高的])',
+        lambda m: _CN_DIGIT[m.group(1)] + '.' + ''.join(_CN_DIGIT[c] for c in m.group(2)),
+        t,
+    )
+    # 楼层与回路序数：「四楼」「三层」「第两回路/第二回路」→「4楼」「3层」「第2回路」
+    t = re.sub(r'([一二两三四五])([楼层])', lambda m: _CN_DIGIT[m.group(1)] + m.group(2), t)
+    t = re.sub(r'第([一二两三四五六七八九])(个?回路|路|空开)', lambda m: '第' + _CN_DIGIT[m.group(1)] + m.group(2), t)
+    return t.strip()
 
 
 def _asr_base():
@@ -72,8 +195,66 @@ def _asr_base():
     return os.path.join(ROOT, 'tools', 'asr')
 
 
+def asr_find_sensevoice():
+    """查找 sherpa-onnx SenseVoiceSmall 模型目录（含 tokens.txt + model*.onnx，目录名含 sense）"""
+    base = _asr_base()
+    if not os.path.isdir(base):
+        return None
+    hits = []
+    for root, dirs, files in os.walk(base):
+        depth = root.count(os.sep) - base.count(os.sep)
+        if depth >= 3:
+            dirs[:] = []
+            continue
+        if 'sense' not in os.path.basename(root).lower() and 'sense' not in root.lower():
+            continue
+        pick = {}
+        for f in files:
+            lf = f.lower()
+            if lf == 'tokens.txt':
+                pick['tokens'] = os.path.join(root, f)
+            elif lf.endswith('.onnx') and lf.startswith('model'):
+                cur = pick.get('model', '')
+                if not cur or ('.int8.' in lf and '.int8.' not in cur):
+                    pick['model'] = os.path.join(root, f)
+        if len(pick) == 2:
+            pick['dir'] = root
+            hits.append(pick)
+    hits.sort(key=lambda x: x['dir'])
+    return hits[0] if hits else None
+
+
+def asr_find_paraformer():
+    """查找 sherpa-onnx Paraformer-zh 离线模型目录（含 tokens.txt + model*.onnx，目录名含 paraformer）"""
+    base = _asr_base()
+    if not os.path.isdir(base):
+        return None
+    hits = []
+    for root, dirs, files in os.walk(base):
+        depth = root.count(os.sep) - base.count(os.sep)
+        if depth >= 3:
+            dirs[:] = []
+            continue
+        if 'paraformer' not in root.lower():
+            continue
+        pick = {}
+        for f in files:
+            lf = f.lower()
+            if lf == 'tokens.txt':
+                pick['tokens'] = os.path.join(root, f)
+            elif lf.endswith('.onnx') and lf.startswith('model'):
+                cur = pick.get('model', '')
+                if not cur or ('.int8.' in lf and '.int8.' not in cur):
+                    pick['model'] = os.path.join(root, f)
+        if len(pick) == 2:
+            pick['dir'] = root
+            hits.append(pick)
+    hits.sort(key=lambda x: x['dir'])
+    return hits[0] if hits else None
+
+
 def asr_find_sherpa():
-    """找一个 sherpa-onnx 流式模型目录：同一层里要有 tokens.txt + encoder/decoder/joiner .onnx"""
+    """找一个 sherpa-onnx 流式 zipformer 模型目录：同一层里要有 tokens.txt + encoder/decoder/joiner .onnx"""
     base = _asr_base()
     if not os.path.isdir(base):
         return None
@@ -89,7 +270,6 @@ def asr_find_sherpa():
             if lf.endswith('.onnx'):
                 for k in ('encoder', 'decoder', 'joiner'):
                     if lf.startswith(k):
-                        # int8 优先：体积减半、速度更快，精度几乎无损
                         cur = pick.get(k, '')
                         if not cur or ('.int8.' in lf and '.int8.' not in cur):
                             pick[k] = os.path.join(root, f)
@@ -105,7 +285,7 @@ def asr_find_sherpa():
 
 
 def asr_find_dir():
-    """找 vosk 模型目录：tools/asr/vosk-model-*（没装 sherpa 时的兜底）"""
+    """找 vosk 模型目录：tools/asr/vosk-model-*（兜底）"""
     base = _asr_base()
     if not os.path.isdir(base):
         return ''
@@ -120,15 +300,94 @@ def asr_find_dir():
     return ''
 
 
-def _asr_load_sherpa(errs):
-    p = asr_find_sherpa()
+def _asr_load_sensevoice(errs):
+    p = asr_find_sensevoice()
     if not p:
-        errs.append('没找到 sherpa 模型（tools/asr/<model>/ 下需要 tokens.txt 与 encoder/decoder/joiner .onnx）')
         return False
     try:
         import sherpa_onnx
     except ImportError:
-        errs.append('没装 sherpa-onnx（pip install sherpa-onnx）')
+        errs.append('没装 sherpa-onnx（pip install sherpa-onnx numpy）')
+        return False
+    try:
+        n = max(2, min(6, (os.cpu_count() or 4) // 2))
+        ASR['rec'] = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=p['model'],
+            tokens=p['tokens'],
+            language='zh',
+            use_itn=True,
+            num_threads=n,
+            provider='cpu',
+        )
+        ASR['state'] = 'ready'
+        ASR['engine'] = 'sherpa-sensevoice'
+        ASR['dir'] = p['dir']
+        ASR['model'] = 'SenseVoiceSmall (' + os.path.basename(p['dir']) + ')'
+        return True
+    except Exception as e:
+        errs.append('SenseVoice 加载失败 %s: %s' % (type(e).__name__, e))
+        return False
+
+
+def _asr_load_paraformer(errs):
+    p = asr_find_paraformer()
+    if not p:
+        return False
+    try:
+        import sherpa_onnx
+    except ImportError:
+        errs.append('没装 sherpa-onnx（pip install sherpa-onnx numpy）')
+        return False
+    try:
+        n = max(2, min(6, (os.cpu_count() or 4) // 2))
+        ASR['rec'] = sherpa_onnx.OfflineRecognizer.from_paraformer(
+            paraformer=p['model'],
+            tokens=p['tokens'],
+            num_threads=n,
+            provider='cpu',
+        )
+        ASR['state'] = 'ready'
+        ASR['engine'] = 'sherpa-paraformer'
+        ASR['dir'] = p['dir']
+        ASR['model'] = 'Paraformer-zh (' + os.path.basename(p['dir']) + ')'
+        return True
+    except Exception as e:
+        errs.append('Paraformer 加载失败 %s: %s' % (type(e).__name__, e))
+        return False
+
+
+def _asr_load_funasr(errs):
+    want = os.environ.get('FUNASR_MODEL', '').strip()
+    try:
+        from funasr import AutoModel
+    except ImportError:
+        if want:
+            errs.append('已配置 FUNASR_MODEL 但未安装 funasr（pip install funasr modelscope）')
+        return False
+    try:
+        model_id = want or 'iic/SenseVoiceSmall'
+        _, hw_str = _load_hotwords_file()
+        ASR['hotwords'] = hw_str
+        ASR['funasr'] = AutoModel(model=model_id, disable_update=True)
+        ASR['state'] = 'ready'
+        ASR['engine'] = 'funasr'
+        ASR['dir'] = model_id
+        ASR['model'] = 'FunASR (' + model_id + ')'
+        return True
+    except Exception as e:
+        errs.append('FunASR 加载失败 %s: %s' % (type(e).__name__, e))
+        return False
+
+
+def _asr_load_sherpa(errs):
+    p = asr_find_sherpa()
+    if not p:
+        errs.append('没找到 SenseVoice/Paraformer/zipformer 模型（运行 python tools/get_sensevoice.py 可一键安装高精度 SenseVoiceSmall）')
+        return False
+    try:
+        import sherpa_onnx
+    except ImportError:
+        errs.append('没装 sherpa-onnx（pip install sherpa-onnx numpy）')
         return False
     try:
         n = max(1, min(4, (os.cpu_count() or 2) // 2))
@@ -176,15 +435,19 @@ def _asr_load_vosk(errs):
 
 
 def asr_load():
-    """加载模型（只加载一次，几秒），返回是否可用"""
+    """加载模型（只加载一次），按 SenseVoiceSmall → Paraformer-zh → FunASR → zipformer → vosk 优先顺序"""
     with ASR_LOCK:
         if ASR['state'] == 'ready':
             return True
         if ASR['state'] == 'error':
-            return False               # 已经试过且失败，别每次请求都重试
+            return False
         ASR['state'] = 'loading'
         errs = []
-        if _asr_load_sherpa(errs) or _asr_load_vosk(errs):
+        if (_asr_load_sensevoice(errs)
+                or _asr_load_paraformer(errs)
+                or _asr_load_funasr(errs)
+                or _asr_load_sherpa(errs)
+                or _asr_load_vosk(errs)):
             ASR['err'] = ''
             return True
         ASR['state'] = 'error'
@@ -192,14 +455,28 @@ def asr_load():
         return False
 
 
+def _asr_probe_model_name():
+    sv = asr_find_sensevoice()
+    if sv:
+        return 'SenseVoiceSmall (' + os.path.basename(sv['dir']) + ')'
+    pf = asr_find_paraformer()
+    if pf:
+        return 'Paraformer-zh (' + os.path.basename(pf['dir']) + ')'
+    sp = asr_find_sherpa()
+    if sp:
+        return os.path.basename(sp['dir'])
+    vd = asr_find_dir()
+    return os.path.basename(vd) if vd else ''
+
+
 def asr_info():
     d = ASR['dir'] or _asr_base()
+    avail = bool(asr_find_sensevoice() or asr_find_paraformer() or asr_find_sherpa() or asr_find_dir() or os.environ.get('FUNASR_MODEL'))
     return {
-        'ok': ASR['state'] == 'ready' or (ASR['state'] in ('idle', 'loading')
-                                          and bool(asr_find_sherpa() or asr_find_dir())),
+        'ok': ASR['state'] == 'ready' or (ASR['state'] in ('idle', 'loading') and avail),
         'state': ASR['state'],
-        'engine': ASR['engine'] or 'sherpa-onnx',
-        'model': ASR['model'] or os.path.basename(asr_find_sherpa()['dir'] if asr_find_sherpa() else ''),
+        'engine': ASR['engine'] or ('sherpa-sensevoice' if asr_find_sensevoice() else 'sherpa-onnx'),
+        'model': ASR['model'] or _asr_probe_model_name(),
         'dir': ASR['dir'] or d,
         'err': ASR['err'],
         'sessions': len(ASR_SESS),
@@ -220,9 +497,11 @@ def asr_new():
     asr_tidy()
     sid = uuid.uuid4().hex[:12]
     with ASR_REC:
-        if ASR['engine'] == 'sherpa-onnx':
-            ASR_SESS[sid] = {'st': ASR['rec'].create_stream(),
-                             'text': '', 'ts': time.time(), 'got': 0}
+        eng = ASR['engine']
+        if eng in ('sherpa-sensevoice', 'sherpa-paraformer', 'funasr'):
+            ASR_SESS[sid] = {'buf': bytearray(), 'last_dec': 0, 'text': '', 'ts': time.time(), 'got': 0}
+        elif eng == 'sherpa-onnx':
+            ASR_SESS[sid] = {'st': ASR['rec'].create_stream(), 'text': '', 'ts': time.time(), 'got': 0}
         else:
             import vosk
             rec = vosk.KaldiRecognizer(ASR['vosk'], 16000)
@@ -232,21 +511,12 @@ def asr_new():
 
 
 def asr_cn(t):
-    """中文结果里有些引擎会带空格，去掉更符合输入习惯；有英文单词时保留"""
-    t = (t or '').strip()
-    if not t:
-        return ''
-    return t if any(c.isascii() and c.isalpha() for c in t) else t.replace(' ', '')
+    """中文结果规整 + BIM/医院热词校准"""
+    return asr_bim_fix(t)
 
 
 def _pcm_to_float(data):
-    """int16 PCM 字节 → [-1,1] 的浮点波形。
-
-    有 numpy 就走 numpy（快）；没有就用标准库 array 兜底。
-    这一条是必需的：sherpa-onnx 2.x 不再把 numpy 装成依赖，
-    缺了它 accept_waveform 拿不到数据，识别会**静默返回空字符串**——
-    接口不报错、耗时 0ms、页面上就是"一直听但什么都不出来"，极难查。
-    """
+    """int16 PCM 字节 → [-1,1] 的浮点波形"""
     if not data:
         return None
     try:
@@ -266,8 +536,59 @@ def _pcm_to_float(data):
     return [v / 32768.0 for v in a] or None
 
 
+def _prep_audio(samples):
+    """首尾静音裁剪 + 自适应峰值增益归一化（显著提升笔记本/远场低音量麦克风准确率）"""
+    if samples is None:
+        return None
+    try:
+        import numpy as np
+        a = np.asarray(samples, dtype=np.float32)
+        if a.size < 320:
+            return a
+        # 去除直流偏置
+        a = a - float(np.mean(a))
+        # 首尾静音裁剪（保留前后 120ms 缓冲，避免切掉首尾辅音）
+        thr = 0.012
+        idx = np.where(np.abs(a) > thr)[0]
+        if idx.size > 0:
+            pad = 1920  # 120ms @ 16kHz
+            lo = max(0, int(idx[0]) - pad)
+            hi = min(a.size, int(idx[-1]) + pad)
+            a = a[lo:hi]
+        peak = float(np.max(np.abs(a))) if a.size else 0.0
+        if 0.008 < peak < 0.75:
+            gain = min(6.0, 0.85 / peak)
+            a = np.clip(a * gain, -1.0, 1.0)
+        return a
+    except Exception:
+        return samples
+
+
+def _offline_decode(raw_bytes):
+    a = _prep_audio(_pcm_to_float(raw_bytes))
+    if a is None:
+        return ''
+    eng = ASR['engine']
+    if eng in ('sherpa-sensevoice', 'sherpa-paraformer'):
+        rec = ASR['rec']
+        st = rec.create_stream()
+        st.accept_waveform(16000, a)
+        rec.decode_stream(st)
+        raw_txt = getattr(st.result, 'text', '') if hasattr(st, 'result') else ''
+        return asr_cn(raw_txt)
+    if eng == 'funasr':
+        kw = {'input': a, 'cache': {}, 'language': 'zh', 'use_itn': True}
+        if ASR.get('hotwords'):
+            kw['hotword'] = ASR['hotwords']
+        res = ASR['funasr'].generate(**kw)
+        if isinstance(res, list) and res and isinstance(res[0], dict):
+            return asr_cn(res[0].get('text', ''))
+        return ''
+    return ''
+
+
 def _sherpa_feed(s, data):
-    """流式喂 PCM(int16 mono 16k)，返回这半句目前的最佳文字（本身是累计的）"""
+    """流式喂 PCM(int16 mono 16k)，返回这半句目前的最佳文字"""
     rec = ASR['rec']
     st = s['st']
     a = _pcm_to_float(data)
@@ -303,7 +624,17 @@ def asr_feed(sid, data):
     s['got'] += len(data)
     with ASR_REC:
         try:
-            if ASR['engine'] == 'sherpa-onnx':
+            eng = ASR['engine']
+            if eng in ('sherpa-sensevoice', 'sherpa-paraformer', 'funasr'):
+                s['buf'].extend(data)
+                # 每累计 ~0.85 秒新语音做一次快速预览，兼顾边说边出字与整句高精度
+                if len(s['buf']) - s['last_dec'] >= 16000 * 2 * 0.85:
+                    s['last_dec'] = len(s['buf'])
+                    t = _offline_decode(bytes(s['buf']))
+                    if t:
+                        s['text'] = t
+                return '', s['text']
+            if eng == 'sherpa-onnx':
                 return _sherpa_feed(s, data)
             return _vosk_feed(s, data)
         except Exception as e:
@@ -317,7 +648,13 @@ def asr_end(sid):
         return ''
     with ASR_REC:
         try:
-            if ASR['engine'] == 'sherpa-onnx':
+            eng = ASR['engine']
+            if eng in ('sherpa-sensevoice', 'sherpa-paraformer', 'funasr'):
+                if s['buf']:
+                    t = _offline_decode(bytes(s['buf']))
+                    if t:
+                        s['text'] = t
+            elif eng == 'sherpa-onnx':
                 rec = ASR['rec']
                 st = s['st']
                 st.input_finished()
@@ -333,15 +670,14 @@ def asr_end(sid):
                     s['text'] = (s['text'] + ' ' + t).strip()
         except Exception:
             pass
-    return s['text'].strip()
-
+    return asr_cn(s['text'])
 
 def parse_args():
     ap = argparse.ArgumentParser(description='AIbim demo server with same-origin LLM proxy')
     ap.add_argument('--target', default=DEFAULT_TARGET, help='上游大模型地址（含 /v1），默认 siruijie 网关')
     ap.add_argument('--key', default='', help='上游 Key；不填则转发页面带来的 Authorization')
     ap.add_argument('--key-file', default='', help='从文件读 Key（第一行），比命令行安全些')
-    ap.add_argument('--model', default='', help='默认模型名；不填则启动时从 /models 里自动挑一个')
+    ap.add_argument('--model', default='', help='指定模型名；留空时自动从网关 /models 锁定 27b 模型')
     ap.add_argument('--port', type=int, default=8823)
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--timeout', type=int, default=120, help='上游超时秒数，默认 120')
@@ -364,8 +700,7 @@ def read_key():
 
 
 # 自动挑模型时的偏好顺序（先按关键词命中，再按"看起来能聊"的兜底）
-MODEL_PREF = ['gpt-4o-mini', 'gpt-4o', 'deepseek-chat', 'deepseek', 'max', 'plus', 'pro',
-              'claude', 'glm-4', 'qwen', 'moonshot', 'gemini', 'doubao', 'yi-']
+MODEL_PREF = ['27b', '2.7b', 'qwen3.8-27b', 'qwen3.5-27b', 'qwen3-27b', 'qwen']
 MODEL_BAD = ('seedream', 'dall-e', 'image', 'tts', 'whisper', 'embed', 'rerank', 'video', 'sora', 'kling', 'midjourney')
 
 
@@ -381,14 +716,14 @@ TOOL_PROBE = [{
 
 def _probe(model, key, target):
     """确认这个模型真的能用。返回 'ok'（能聊且支持工具调用）/ 'notools'（能聊但工具调用报错）/ False（用不了）"""
-    headers = {'Content-Type': 'application/json'}
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0 AI-BIM/2.0'}
     if key:
         headers['Authorization'] = 'Bearer ' + key
     url = target.rstrip('/') + '/chat/completions'
 
     def post(body):
         req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method='POST')
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=30, context=ssl._create_unverified_context()) as r:
             r.read()
             return r.status == 200
 
@@ -413,10 +748,12 @@ def _probe(model, key, target):
 def pick_model(key, target):
     """从上游 /models 里挑一个能聊、且真的能通的模型"""
     url = target.rstrip('/') + '/models'
-    headers = {'Authorization': 'Bearer ' + key} if key else {}
+    headers = {'User-Agent': 'Mozilla/5.0 AI-BIM/2.0'}
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
     try:
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.urlopen(req, timeout=20, context=ssl._create_unverified_context()) as r:
             j = json.loads(r.read().decode('utf-8', 'ignore'))
     except Exception as e:
         print('  拉模型列表失败：%s' % e, file=sys.stderr)
@@ -424,7 +761,11 @@ def pick_model(key, target):
     arr = j.get('data') or j.get('models') or []
     ids = [m.get('id') if isinstance(m, dict) else str(m) for m in arr]
     ids = [i for i in ids if i and not any(b in i.lower() for b in MODEL_BAD)]
-    MODEL_IDS[:] = ids                      # 给 /llm-config 用：网关真实可聊的模型名
+    # 严格优先锁定 27b / 2.7b 模型（若网关存在 27b 系列则只暴露并使用 27b，避免误选其他不可用模型）
+    only27 = [i for i in ids if ('27b' in i.lower() or '2.7b' in i.lower())]
+    if only27:
+        ids = only27
+    MODEL_IDS[:] = ids                      # 给 /llm-config 用：网关真实可聊的 27b 模型名
 
     ordered, seen = [], set()
     for p in MODEL_PREF:
@@ -474,7 +815,7 @@ class Handler(SimpleHTTPRequestHandler):
         raw = self.rfile.read(n) if n else None
         url = self._upstream(self.path)
 
-        headers = {'Content-Type': self.headers.get('Content-Type') or 'application/json'}
+        headers = {'Content-Type': self.headers.get('Content-Type') or 'application/json', 'User-Agent': 'Mozilla/5.0 AI-BIM/2.0'}
         if ARGS.key:
             headers['Authorization'] = 'Bearer ' + ARGS.key
         elif self.headers.get('Authorization'):
@@ -483,8 +824,11 @@ class Handler(SimpleHTTPRequestHandler):
             headers['api-key'] = self.headers['api-key']
 
         req = urllib.request.Request(url, data=raw, headers=headers, method=method)
+        _ssl_ctx = ssl.create_default_context()
+        _ssl_ctx.check_hostname = False
+        _ssl_ctx.verify_mode = ssl.CERT_NONE
         try:
-            with urllib.request.urlopen(req, timeout=ARGS.timeout) as r:
+            with urllib.request.urlopen(req, timeout=ARGS.timeout, context=_ssl_ctx) as r:
                 body, code = r.read(), r.status
                 ctype = r.headers.get('Content-Type', 'application/json')
         except urllib.error.HTTPError as e:
@@ -535,6 +879,8 @@ class Handler(SimpleHTTPRequestHandler):
                 'model': CFG['model'],
                 'hasKey': CFG['hasKey'],
                 'target': CFG['target'],
+                # 本机有没有 edge-tts：页面据此决定走服务端真人音色，还是回落浏览器合成音
+                'tts': HAS_EDGE_TTS,
                 # 网关真实可用的模型名，页面拿它判断"用户存的模型名是不是个假的"
                 'models': CFG.get('models') or []
             }).encode('utf-8')
@@ -557,6 +903,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
         path, qs = u.path, urllib.parse.parse_qs(u.query)
+        if path == '/tts':
+            return self._tts_speak()
         if path.startswith('/asr/'):
             return self._asr(path, qs)
         if path.startswith(self.PREFIX + '/'):
@@ -564,6 +912,27 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(404, 'Not Found')
 
     # ---- 离线识别：会话式，边说边出字 ----
+    def _tts_speak(self):
+        if not HAS_EDGE_TTS:
+            return self._json(503, {'error': 'edge-tts not installed'})
+        try:
+            body = json.loads(self._body().decode('utf-8', 'ignore') or '{}')
+            text = str(body.get('text') or '').strip()[:140]
+            if not text:
+                return self._json(400, {'error': 'empty text'})
+            data = _edge_tts_synth(text)
+            if data and len(data) > 200:
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            return self._json(503, {'error': 'tts empty'})
+        except Exception as e:
+            return self._json(503, {'error': str(e)})
+
     def _body(self):
         try:
             n = int(self.headers.get('Content-Length') or 0)
@@ -587,7 +956,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(410, {'ok': False, 'err': '会话已过期'})
             return self._json(200, {'ok': True, 'text': text, 'partial': partial})
         if path == '/asr/final':
-            self._body()
+            tail = self._body()
+            if tail:
+                asr_feed(sid, tail)
             return self._json(200, {'ok': True, 'text': asr_end(sid)})
         if path == '/asr/cancel':
             self._body()
@@ -651,7 +1022,7 @@ def main():
 
     CFG['hasKey'] = bool(ARGS.key)
     CFG['target'] = ARGS.target
-    CFG['model'] = ARGS.model or pick_model(ARGS.key, ARGS.target)
+    CFG['model'] = ARGS.model or pick_model(ARGS.key, ARGS.target) or 'qwen3.8-27b'
     CFG['models'] = list(MODEL_IDS)
     if CFG['model'] and CFG['model'] not in CFG['models']:
         CFG['models'].insert(0, CFG['model'])
@@ -665,7 +1036,7 @@ def main():
     if ARGS.no_asr:
         print('语音：已按 --no-asr 关闭，页面用浏览器识别')
     else:
-        has = asr_find_sherpa() or asr_find_dir()
+        has = asr_find_sensevoice() or asr_find_paraformer() or asr_find_sherpa() or asr_find_dir()
         if has:
             print('语音：准备加载离线识别模型（首次说话前已后台预热）')
             sys.stdout.flush()
@@ -676,7 +1047,7 @@ def main():
                                              sys.stdout.flush()),
                              daemon=True).start()
         else:
-            print('语音：没找到本地模型（tools/asr/ 下既没有 sherpa 的 onnx，也没有 vosk 目录）')
+            print('语音：没找到本地模型（运行 python tools/get_sensevoice.py 可一键下载高精度 SenseVoiceSmall 模型）')
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

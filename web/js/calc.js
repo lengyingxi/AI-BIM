@@ -633,6 +633,140 @@
     return Math.abs(op.at - selfAt) < 0.03 && Math.abs(op.w - (self.w || 0)) < 0.03;
   }
 
+
+  /* ---------------- 中国消防与医院建筑规范校验（门窗改造 / 拆墙打通） ----------------
+     依据：
+       - 《建筑设计防火规范》GB 50016-2014（2018年版）
+       - 《建筑防火通用规范》GB 55037-2022
+       - 《综合医院建筑设计规范》GB 51039-2014
+       - 《放射诊断放射防护要求》GBZ 130-2020
+       - 《民用建筑设计统一标准》GB 50352-2019
+  */
+  C.fireCheck = function (kind, o) {
+    const M = window.BIM_MODEL;
+    const wall = o.wall;
+    const blocks = [], warns = [], guides = [];
+    if (!wall) return { blocks, warns, guides };
+
+    const rooms = [];
+    if (o.room) rooms.push(o.room);
+    // 仅取真正紧贴洞口位置的相邻房间（避免长走廊隔墙远端的楼梯间/机房误杀本房间门洞）
+    const [wax, way] = wall.p1 || [0, 0], [wbx, wby] = wall.p2 || [0, 0];
+    const wLen = Math.hypot(wbx - wax, wby - way) || 1;
+    const wux = (wbx - wax) / wLen, wuy = (wby - way) / wLen;
+    const hasAt = o.at != null;
+    const opx = hasAt ? (wax + wux * o.at) : null;
+    const opy = hasAt ? (way + wuy * o.at) : null;
+    const halfSpan = Math.max(0.4, (o.w || 1.2) / 2);
+    (wall.rooms || []).forEach(rid => {
+      const r = M.rooms.find(x => x.id === rid);
+      if (!r || rooms.indexOf(r) >= 0) return;
+      if (hasAt) {
+        // 只有房间范围在洞口左右包络内才计入（容差 0.30m）
+        const inX = opx >= r.x0 - halfSpan - 0.15 && opx <= r.x1 + halfSpan + 0.15;
+        const inY = opy >= r.y0 - halfSpan - 0.15 && opy <= r.y1 + halfSpan + 0.15;
+        if (!inX || !inY) return;
+      }
+      rooms.push(r);
+    });
+    const uses = rooms.map(r => (r.use || '') + ' ' + (r.name || '')).join(' ');
+    const isStair = rooms.some(r => r.zone === 'core' || /楼梯间/.test(r.use || ''));
+    const isOR = /手术室|ICU|重症监护/.test(uses);
+    const isRad = /CT|MRI|核磁|DR|摄片/.test(uses);
+    const isWard = /病房|抢救室|复苏室/.test(uses);
+    const isPlant = /机房/.test(uses);
+    const w = o.w || 0, sill = o.sill == null ? 0.9 : o.sill;
+
+    const addBlock = (code, reason, guide) => {
+      blocks.push({ t: reason + '（依据：' + code + '）', k: 'fire', code: code, guide: guide });
+      guides.push({ code: code, reason: reason, guide: guide });
+    };
+    const addWarn = (code, tip, guide) => {
+      warns.push(tip + '（' + code + '）');
+      if (guide) guides.push({ code: code, reason: tip, guide: guide });
+    };
+
+    if (kind === 'window') {
+      if (isStair) {
+        addBlock('GB 50016-2014 第6.4.1/6.4.3条、GB 55037-2022 第7.1.8条',
+          '防烟楼梯间及其前室墙体严禁开设普通窗或非防火洞口，避免烟气侵入疏散通道',
+          '取消开窗；若外墙确需自然采光，须采用耐火完整性 ≥1.00h 的不可开启乙级防火窗，且不得影响正压送风防烟。');
+      }
+      if (wall.kind !== 'ext' && isRad) {
+        addBlock('GBZ 130-2020 第5.2条、GB 50016 第6.2.2条',
+          '放射影像室（CT/MRI/DR）内隔墙为防辐射/射频屏蔽墙兼防火隔墙，严禁开设普通内窗',
+          '如需观察患者，须设置 ≥3.0mm 铅当量防辐射铅玻璃固定观察窗（MRI室须采用专用铜网射频屏蔽窗），且与墙体同等耐火极限。');
+      } else if (wall.kind !== 'ext' && isOR) {
+        addBlock('GB 50016-2014 第5.4.5/6.2.2条、GB 51039-2014 第5.21.1条',
+          '洁净手术室/ICU 防火隔墙（耐火极限 ≥2.00h）严禁开设普通观察窗，防止破坏防火防烟与洁净压差',
+          '取消普通开窗；如确需医护观察，须采用乙级以上（≥1.00h）不可开启固定双层中空防火玻璃观察窗，并做气密密封。');
+      }
+      if (wall.kind === 'ext') {
+        if (sill < 0.9) {
+          addBlock('GB 50016-2014 第6.2.5条、GB 50352-2019 第6.7.3条',
+            '外墙窗台高度 ' + fmt(sill, 2) + 'm 低于规范限值 0.90m，不允许直接开设低窗台普通窗（存在高空坠落与竖向火势蔓延风险）',
+            '将窗台高度抬高至 ≥0.90m，并确保上下层窗间墙实体高度 ≥1.20m（设自动喷淋时 ≥0.80m）。');
+        }
+      }
+    } else if (kind === 'door') {
+      if (wall.kind === 'ext' && wall.floor > 1) {
+        addBlock('GB 55037-2022 第7.1.1条、GB 50352-2019 第6.7.3条',
+          wall.floor + 'F 临空外墙严禁开设普通平开门，存在高空坠落及破坏建筑防火间距风险',
+          '取消外墙开门，改在室内医疗走廊侧防火隔墙上按疏散要求开设防火门。');
+      }
+      if (isStair) {
+        if (w < 0.90) {
+          addBlock('GB 50016-2014 第5.5.18/6.4.3条、GB 55037-2022 第7.1.4条',
+            '防烟楼梯间疏散门净宽 ' + fmt(w, 2) + 'm 小于规范最低限值 0.90m（医院建议 ≥1.10m），严禁缩小疏散净宽',
+            '取消缩小修改；须保持门宽 ≥1.10m 并采用向疏散方向开启的乙级防火门（配闭门器及顺序器）。');
+        } else {
+          addBlock('GB 50016-2014 第6.4.3条、GB 55037-2022 第7.1.8条',
+            '防烟楼梯间门必须为向疏散方向开启的乙级防火门（耐火极限 ≥1.00h），严禁随意增设普通门、改为普通门或拆除闭门器',
+            '禁止在防烟楼梯间墙体直接开设或改装普通门；确需疏散口改造须经消防专项设计审查并采用乙级及以上防火门。');
+        }
+      } else if ((isWard || isOR) && w < 1.10) {
+        addBlock('GB 51039-2014 第5.1.6/5.19.2条、GB 50016 第5.5.18条',
+          '医院病房/抢救/手术/ICU 用房门宽 ' + fmt(w, 2) + 'm 不满足病床推行及消防疏散最小净宽 1.10m 要求，不允许修改或开设',
+          '将门洞总宽调整至 ≥1.22m（净宽 ≥1.10m，推荐 1.40m 医用子母防火门），确保急救推床与消防疏散畅通。');
+      } else if (w < 0.90) {
+        addBlock('GB 50016-2014 第5.5.18条、GB 55037-2022 第7.1.4条',
+          '公共建筑及医院房间疏散门宽度 ' + fmt(w, 2) + 'm 小于最小净宽 0.90m 规范限值，不允许修改或开设',
+          '将门洞总宽调整至 ≥1.02m（净宽 ≥0.90m，医疗通道门建议 ≥1.22m）。');
+      }
+      if (isRad && !o.self) {
+        addBlock('GBZ 130-2020 第5.2条、GB 50016 第6.2.2条',
+          '放射科（CT/MRI/DR）屏蔽隔墙严禁随意开设普通门，须采用与墙体等铅当量（≥3~4mmPb）或磁屏蔽的专用防辐射电动气密防火门',
+          '取消普通开门；如需增设出入口，须由辐射防护专项设计并设置等铅当量防辐射防火门及工作警示灯。');
+      } else if (isOR && !o.self) {
+        addBlock('GB 51039-2014 第5.21.1条、GB 50016-2014 第5.4.5条',
+          '洁净手术部/ICU 防火隔墙（耐火极限 ≥2.00h）严禁随意开设普通门，防止破坏防火防烟与洁净区正压压差',
+          '取消普通开门；确需连通应通过缓冲前室设置乙级以上医用自动气密防火门。');
+      }
+    } else if (kind === 'passage') {
+      if (isStair) {
+        addBlock('GB 50016-2014 第6.4.3条、GB 55037-2022 第7.1.8条',
+          '防烟楼梯间必须采用耐火极限 ≥2.00h 的防火隔墙独立围合，严禁拆墙打通',
+          '保留完整楼梯间围护隔墙，仅允许设置向疏散方向开启的乙级防火门。');
+      }
+      if (isRad) {
+        addBlock('GBZ 130-2020 第5.2条、GB 51039-2014 第5.6条',
+          'CT/MRI/DR 影像室墙体承担辐射防护（2~4mmPb）或磁屏蔽及防火分隔功能，严禁拆墙打通',
+          '严禁拆除屏蔽隔墙；如需大型设备吊装或人员连通，须经专项辐射防护设计并设置专用屏蔽门。');
+      }
+      if (isOR) {
+        addBlock('GB 50016-2014 第5.4.5条、GB 55037-2022 第4.1.2条、GB 51039-2014 第5.21.1条',
+          '洁净手术室/ICU 属于医院重点防火防烟与洁净分区（耐火极限 ≥2.00h），严禁直接拆墙打通',
+          '维持防火隔墙完整；如需内部连通，应改设乙级以上医用防火气密门或通过缓冲前室过渡。');
+      }
+      if (isPlant && !isStair && !isRad && !isOR) {
+        addBlock('GB 50016-2014 第6.2.7条、GB 55037-2022 第4.1.6条',
+          '空调/配电/设备机房须采用耐火极限 ≥2.00h 的防火隔墙独立分隔，严禁直接拆墙打通',
+          '保留设备机房完整防火隔墙；如需人员或设备通行，须改设甲/乙级防火门。');
+      }
+    }
+    return { blocks, warns, guides };
+  };
+
   C.door = function (o) {
     const M = window.BIM_MODEL;
     const wall = o.wall, at = o.at, w = o.w, h = o.h || 2.1;
@@ -756,9 +890,12 @@
     if (w > 1.4) warns.push('门比较宽，门顶上要加固');
     if (wall.kind === 'part') warns.push('这是内隔墙，门顶上要补一根过梁');
 
+    const fc = C.fireCheck('door', { wall, at, w, h, room: o.room, self: o.self });
+    fc.blocks.forEach(b => blocks.push(b));
+    fc.warns.forEach(ww => warns.push(ww));
     return {
       pass: blocks.length === 0, blocks: dedupeBlocks(blocks), warns: dedupeStrs(warns),
-      at, w, h, wall, L, conduits: chits
+      fireGuides: fc.guides, at, w, h, wall, L, conduits: chits
     };
   };
 
@@ -851,9 +988,12 @@
       blocks.push({ t: conduitText(chits), k: 'conduit', conduits: chits });
     }
 
+    const fc = C.fireCheck('window', { wall, at, w, h, sill, room: o.room, self: o.self });
+    fc.blocks.forEach(b => blocks.push(b));
+    fc.warns.forEach(ww => warns.push(ww));
     return {
       pass: blocks.length === 0, blocks: dedupeBlocks(blocks), warns: dedupeStrs(warns),
-      at, w, h, sill, wall, L, conduits: chits
+      fireGuides: fc.guides, at, w, h, sill, wall, L, conduits: chits
     };
   };
 
@@ -968,8 +1108,11 @@
     if (h >= 2.2) warns.push('隔声会明显下降，需要时加隔声门斗');
     if (wall.t < 0.2) warns.push('墙比较薄（' + fmt(wall.t, 2) + ' m），洞口边缘容易崩，要做护角');
 
+    const fc = C.fireCheck('passage', { wall, at, w, h, room: o.room, demolish: whole });
+    fc.blocks.forEach(b => blocks.push(b));
+    fc.warns.forEach(ww => warns.push(ww));
     return {
-      pass: blocks.length === 0, blocks: dedupeBlocks(blocks), warns: dedupeStrs(warns),
+      pass: blocks.length === 0, blocks: dedupeBlocks(blocks), warns: dedupeStrs(warns), fireGuides: fc.guides,
       at, w, h, sill, wall, L, conduits: chits
     };
   };
@@ -1085,6 +1228,20 @@
       L_.push({ lim: Math.min.apply(null, ts) + 0.05, name: '房间这头的墙端' });
       R_.push({ lim: Math.max.apply(null, ts) - 0.05, name: '房间那头的墙端' });
     }
+    // ★ 同步校验门洞对侧空间（尤其是走廊末端门，左右扩宽不能越过走廊两侧墙体进入隔壁房间）
+    const dcx = ax + ux * at, dcy = ay + uy * at;
+    (M.rooms || []).forEach(r2 => {
+      if (r2.floor !== wall.floor || (o.room && r2.id === o.room.id)) return;
+      if (dcx < r2.x0 - 0.25 || dcx > r2.x1 + 0.25 || dcy < r2.y0 - 0.25 || dcy > r2.y1 + 0.25) return;
+      const ts2 = [[r2.x0, r2.y0], [r2.x1, r2.y0], [r2.x0, r2.y1], [r2.x1, r2.y1]].map(p => proj(p[0], p[1]));
+      const mn2 = Math.min.apply(null, ts2), mx2 = Math.max.apply(null, ts2);
+      // 仅当对侧房间覆盖当前门中心时才约束其两侧边界
+      if (at >= mn2 - 0.05 && at <= mx2 + 0.05) {
+        const lbl = r2.zone === 'corr' ? '走廊侧墙' : '对侧隔墙';
+        L_.push({ lim: mn2 + 0.08, name: lbl });
+        R_.push({ lim: mx2 - 0.08, name: lbl });
+      }
+    });
     const selfAt0 = o.self ? SELF_AT(o.self, wall, ux, uy) : null;
     (wall.openings || []).forEach(op => {
       if (op._new) return;
@@ -1305,4 +1462,103 @@
       '计算依据：GB 50009-2012 附录 C、GB 50010-2010 第 6.2 节、GB 50068-2018（安全等级二级）、GB 50292-2015。' +
       '本计算为单板运维阶段快速校核，不替代整体结构分析与正式鉴定。</div>';
   };
+
+  /* 门窗尺寸修改的中国规范定量校核计算引擎（GB 50016 / GB 51039 / GB 50033 / GB 50189） */
+  C.openingCodeCalc = function (kind, room, opts) {
+    const o = opts || {};
+    const w = Number(o.w || (kind === 'door' ? 1.2 : 1.8));
+    const h = Number(o.h || (kind === 'door' ? 2.2 : 1.6));
+    const sill = Number(o.sill != null ? o.sill : 0.9);
+    const use = (room && room.use) || '';
+    const area = Math.max(1, Number((room && room.area) || ((room ? (room.x1 - room.x0) * (room.y1 - room.y0) : 25))));
+    const items = [];
+    let ok = true;
+
+    if (kind === 'door') {
+      const netW = Math.max(0, +(w - 0.12).toFixed(2));
+      const isBed = /手术|病房|ICU|重症|抢救|影像|MRI|CT/i.test(use);
+      const isCorr = /走廊|大厅|门厅/.test(use);
+      const reqNet = isCorr ? 1.40 : (isBed ? 1.10 : 0.90);
+      const minGross = +(reqNet + 0.12).toFixed(2);
+      const deltaW = +(netW - reqNet).toFixed(2);
+      const codeRef = isBed ? 'GB 51039-2014 第5.2.3条(病床/医疗通行净宽≥1.10m)' : 'GB 50016-2014 第5.5.18条(疏散门净宽≥0.90m)';
+      if (netW < reqNet) {
+        ok = false;
+        items.push({
+          pass: false, metric: '门洞净宽', value: netW + ' m', limit: '≥ ' + reqNet.toFixed(2) + ' m',
+          code: codeRef,
+          advice: '净宽差 ' + Math.abs(deltaW).toFixed(2) + ' m，建议门洞总宽增至 ≥ ' + minGross.toFixed(2) + ' m（含 0.12 m 门框）。'
+        });
+      } else {
+        items.push({
+          pass: true, metric: '门洞净宽', value: netW + ' m（余量 +' + deltaW.toFixed(2) + ' m）',
+          limit: '≥ ' + reqNet.toFixed(2) + ' m', code: codeRef, advice: '满足通行与疏散净宽要求。'
+        });
+      }
+      if (h < 2.10) {
+        ok = false;
+        items.push({
+          pass: false, metric: '门洞高度', value: h.toFixed(2) + ' m', limit: '≥ 2.10 m',
+          code: 'GB 50352-2019 民用建筑设计统一标准',
+          advice: '高度不足 ' + (2.10 - h).toFixed(2) + ' m，建议门高 ≥ 2.20 m。'
+        });
+      }
+      return {
+        ok, kind: 'door', netW, reqNet, minGross, deltaW, items,
+        brief: ok
+          ? ('规范校核通过：净宽 ' + netW + 'm ≥ ' + reqNet.toFixed(2) + 'm。')
+          : ('规范不达标：净宽 ' + netW + 'm < ' + reqNet.toFixed(2) + 'm，建议门宽 ≥ ' + minGross.toFixed(2) + 'm。')
+      };
+    } else {
+      const M = window.BIM_MODEL || {};
+      const otherWins = (M.windows || []).filter(x => room && x.floor === room.floor && x.id !== o.id && x.pos && x.pos[0] >= room.x0 - 0.3 && x.pos[0] <= room.x1 + 0.3 && x.pos[1] >= room.y0 - 0.3 && x.pos[1] <= room.y1 + 0.3);
+      const otherArea = otherWins.reduce((s, x) => s + (x.w || 0) * (x.h || 0), 0);
+      const winArea = +(w * h + otherArea).toFixed(2);
+      const ratioFloor = +(winArea / area).toFixed(3);
+      const reqRatioFloor = /病房|诊室|办公|抢救|观察/.test(use) ? (1 / 7) : (1 / 10);
+      const needArea = +(area * reqRatioFloor).toFixed(2);
+      const minWForLight = +(Math.max(0.6, (needArea - otherArea) / Math.max(0.6, h))).toFixed(2);
+      const wallLen = room ? Math.max(room.x1 - room.x0, room.y1 - room.y0) : 6.0;
+      const wallArea = Math.max(1, +(wallLen * ((room && room.grossHeight) || 3.9)).toFixed(2));
+      const ratioWall = +(winArea / wallArea).toFixed(3);
+
+      if (ratioFloor < reqRatioFloor) {
+        ok = false;
+        items.push({
+          pass: false, metric: '采光窗地比', value: (ratioFloor * 100).toFixed(1) + '%（' + winArea + '/' + area.toFixed(1) + 'm²）',
+          limit: '≥ ' + (reqRatioFloor * 100).toFixed(1) + '%（需 ≥ ' + needArea + 'm²）',
+          code: 'GB 50033-2013 / GB 51039',
+          advice: '采光面积缺口 ' + Math.max(0.1, needArea - winArea).toFixed(2) + ' m²，建议窗宽 ≥ ' + minWForLight + ' m（按窗高 ' + h.toFixed(2) + ' m 计）。'
+        });
+      } else {
+        items.push({
+          pass: true, metric: '采光窗地比', value: (ratioFloor * 100).toFixed(1) + '%',
+          limit: '≥ ' + (reqRatioFloor * 100).toFixed(1) + '%', code: 'GB 50033-2013', advice: '自然采光达标。'
+        });
+      }
+      if (ratioWall > 0.70) {
+        ok = false;
+        items.push({
+          pass: false, metric: '节能窗墙比', value: (ratioWall * 100).toFixed(1) + '%', limit: '≤ 70.0%',
+          code: 'GB 50189-2015',
+          advice: '窗墙比超限 ' + ((ratioWall - 0.70) * 100).toFixed(1) + '%，建议窗宽 ≤ ' + (0.70 * wallArea / h).toFixed(2) + ' m。'
+        });
+      }
+      if (sill < 0.80) {
+        ok = false;
+        items.push({
+          pass: false, metric: '窗槛墙/窗台高度', value: sill.toFixed(2) + ' m', limit: '≥ 0.80 m（防坠落 ≥ 0.90 m）',
+          code: 'GB 50016-2014 第6.2.5条 / GB 50352',
+          advice: '窗台偏低 ' + (0.90 - sill).toFixed(2) + ' m，建议抬高窗台至 ≥ 0.90 m 或增设耐火窗槛墙与防坠护栏。'
+        });
+      }
+      return {
+        ok, kind: 'window', winArea, ratioFloor, reqRatioFloor, ratioWall, sill, minWForLight, items,
+        brief: ok
+          ? ('规范校核通过：窗地比 ' + (ratioFloor * 100).toFixed(1) + '%，窗台高 ' + sill.toFixed(2) + 'm。')
+          : ('规范不达标：' + items.filter(x => !x.pass).map(x => x.metric + ' ' + x.value + '（要求' + x.limit + '）').join('；') + '。')
+      };
+    }
+  };
+
 })();

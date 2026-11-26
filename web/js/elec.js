@@ -34,12 +34,15 @@
      每类拆成 1/2 两条回路，第二条用同色系深一档 ——
      走廊里六根管子并排跑，同色的话根本分不出哪根是哪根。 */
   E.COLOR = {
-    light: 0xf0b429,     // 照明1：琥珀
-    light2: 0xd08b0e,    // 照明2：深琥珀
-    socket: 0x3b9ae1,    // 插座1：蓝
-    socket2: 0x2168ab,   // 插座2：深蓝
-    power: 0xd8544f,     // 动力1：红
-    power2: 0xa03229,    // 动力2：深红
+    light: 0xf5b82e,     // 照明1（南侧）：明琥珀
+    light2: 0xd99012,    // 照明2（北侧）：深琥珀
+    light3: 0xf7d060,    // 照明3（东翼/走廊）：浅金黄
+    socket: 0x3b9ae1,    // 插座1（南侧）：天蓝
+    socket2: 0x1d68b8,   // 插座2（北侧）：深蓝
+    socket3: 0x56b9f5,   // 插座3（东翼/医技）：亮青蓝
+    power: 0xe04f4a,     // 动力1（主机机房）：亮红
+    power2: 0xb02e28,    // 动力2（北侧末端）：深红
+    power3: 0xf0785a,    // 动力3（南侧/东翼末端）：橙红
     reroute: 0x17a673,   // 改线后的走向：绿
     hit: 0xff3b30,       // 冲突：亮红
     off: 0x8a929b        // 分路断开：灰
@@ -51,23 +54,23 @@
   E.colorOf = function (circ) {
     if (!circ) return E.COLOR.off;
     const k = circ.kind, sub = circ.sub === 2 ? 2 : 1;
-    return E.COLOR[sub === 2 ? k + '2' : k] || E.COLOR[k] || E.COLOR.off;
+    return E.COLOR[sub >= 2 ? (k + sub) : k] || E.COLOR[k] || E.COLOR.off;
   };
 
   /* 线管截面（米）：外径/槽宽 + 墙内埋深。数字按常见做法取：
      照明 BV2.5 穿 PC20、插座 BV4 穿 PC25、动力 YJV 走 40×25 线槽 */
   const SEC = {
-    light: { s: 0.030, d: 0.13 },     // s=竖向占位（含保护层），d=墙内埋深（从墙面往里）
-    socket: { s: 0.037, d: 0.15 },
-    power: { s: 0.050, d: 0.18 }
+    light: { s: 0.022, d: 0.024 },    // 真实 JDG20 照明暗管（22×24 mm）
+    socket: { s: 0.026, d: 0.028 },   // 真实 JDG25 插座暗管（26×28 mm）
+    power: { s: 0.036, d: 0.040 }     // 真实 40×36 mm 动力线槽
   };
   E.SEC = SEC;
 
-  /* 走廊干线的截面比支线粗一档：干线是"一根管子喂一层"，支线只是末端 */
+  /* 走廊干线的截面比支线粗一档：真实桥架/干管尺寸 */
   const MAIN_SEC = {
-    light: { s: 0.041, d: 0.14 },
-    socket: { s: 0.049, d: 0.16 },
-    power: { s: 0.064, d: 0.19 }
+    light: { s: 0.036, d: 0.042 },
+    socket: { s: 0.042, d: 0.048 },
+    power: { s: 0.056, d: 0.062 }
   };
   E.MAIN_SEC = MAIN_SEC;
 
@@ -89,9 +92,9 @@
   /* 同类两条回路必须错开标高，否则六根管子在墙里/桥架里叠在一起，看着是一根。
      第二条（照明2/插座2/动力2）统一比第一条再高 0.10 m 走干线、低 0.10 m 走支线 ——
      干线在上、支线在下，两条之间始终留着间距，图上能一根根数出来。 */
-  const SUB_DZ = 0.10;
-  E.zMain = (kind, sub) => (MAIN_Z[kind] || 2.9) + (sub === 2 ? SUB_DZ : 0);
-  E.zBranch = (kind, sub) => (BRANCH_Z[kind] || 2.9) - (sub === 2 ? SUB_DZ : 0);
+  const SUB_DZ = 0.055;
+  E.zMain = (kind, sub) => (MAIN_Z[kind] || 2.9) + ((sub || 1) - 1) * SUB_DZ;
+  E.zBranch = (kind, sub) => (BRANCH_Z[kind] || 2.9) - ((sub || 1) - 1) * SUB_DZ;
 
   /* 管线在拓扑里属于哪一层。原来所有线管一视同仁，看不出"主干—干线—支线"，
      加了这个字段，图例、统计、"这条管归谁"都能说清楚。 */
@@ -452,32 +455,32 @@
           kind: kind, sub: sub, no: no, kind_cn: cn, short: cn,
           label: L + 'F 第' + no + '回路',
           name: L + 'F 第' + no + '回路（' + cn + '）',
-          color: E.COLOR[sub === 2 ? kind + '2' : kind] || E.COLOR[kind],
+          color: E.COLOR[sub >= 2 ? (kind + sub) : kind] || E.COLOR[kind],
           rooms: [], conduits: [], rated: rated,
-          /* 三相轮着接：1/4 接 L1，2/5 接 L2，3/6 接 L3，一层三相基本平衡 */
           phase: 'L' + ((no - 1) % 3 + 1),
           on: true
         });
       };
-      const cA = mkCirc('A', 'light', 1, '照明1', 32);
-      const cB = mkCirc('B', 'light', 2, '照明2', 32);
-      const cC = mkCirc('C', 'socket', 1, '插座1', 32);
-      const cD = mkCirc('D', 'socket', 2, '插座2', 32);
-      const cE = mkCirc('E', 'power', 1, '动力1', 63);
-      const cF = mkCirc('F', 'power', 2, '动力2', 63);
-      const myCircs = [cA, cB, cC, cD, cE, cF];
+      const cA = mkCirc('A', 'light', 1, '照明1(南侧)', 25);
+      const cB = mkCirc('B', 'light', 2, '照明2(北侧)', 25);
+      const cG = mkCirc('G', 'light', 3, '照明3(东翼走廊)', 25);
+      const cC = mkCirc('C', 'socket', 1, '插座1(南侧)', 32);
+      const cD = mkCirc('D', 'socket', 2, '插座2(北侧)', 32);
+      const cH = mkCirc('H', 'socket', 3, '插座3(东翼医技)', 32);
+      const cE = mkCirc('E', 'power', 1, '动力1(主机机房)', 63);
+      const cF = mkCirc('F', 'power', 2, '动力2(北侧末端)', 40);
+      const cI = mkCirc('I', 'power', 3, '动力3(南东末端)', 40);
+      const myCircs = [cA, cB, cG, cC, cD, cH, cE, cF, cI];
       liveCircs.push({ L: L, list: myCircs });
 
-      /* 一间房归哪一条：照明和插座按区域分（南侧走 X1、北侧走 X2，
-         走廊和设备间是公共部分并到 1 号）—— 断一路影响的是连续一片。
-         动力不能这么分：一层只有一间空调机房，按南北分会让动力2 白跑一条回路。
-         实际做法是动力分两级——**动力1 供空调主机（机房），动力2 供各房间的空调末端**，
-         这样两条都带得上房间，语义也对。 */
+      // 每类三分支分区管理：南侧(1) / 北侧(2) / 东翼与公共走廊(3)
       const circOf = (room, kind) => {
-        const second = room.zone === 'north';
-        if (kind === 'light') return second ? cB : cA;
-        if (kind === 'socket') return second ? cD : cC;
-        return isPowerRoom(room) ? cE : cF;
+        const isEastOrCorr = room.zone === 'corr' || (room.x0 >= 32.2 && room.y1 <= 25.9);
+        const isNorth = room.zone === 'north' && !isEastOrCorr;
+        if (kind === 'light') return isEastOrCorr ? cG : (isNorth ? cB : cA);
+        if (kind === 'socket') return isEastOrCorr ? cH : (isNorth ? cD : cC);
+        if (isPowerRoom(room)) return cE;
+        return isNorth ? cF : cI;
       };
       const zM = (c) => E.zMain(c.kind, c.sub);
       const zB = (c) => E.zBranch(c.kind, c.sub);
@@ -508,7 +511,7 @@
         /* 总开关（进线断路器）：一断，本层六条分路全部失电。
            分路断路器（circuits 里那六个）只管自己那一路。 */
         mainOn: true,
-        circuits: [cA.id, cB.id, cC.id, cD.id, cE.id, cF.id]
+        circuits: [cA.id, cB.id, cG.id, cC.id, cD.id, cH.id, cE.id, cF.id, cI.id]
       };
       if (pick) {
         const a = axis(pick.w);
@@ -751,9 +754,21 @@
       const bx = p.x + nx * ((p.t || 0.2) / 2);      // 箱子贴墙那一面的中点
       const by = p.y + ny * ((p.t || 0.2) / 2);
       if (Math.hypot(bx - tx, by - ty) < 0.25) return;
-      const zE = p.z + p.h / 2 + 0.10;              // 从箱子顶进线
-      freeRun('FD-' + p.floor, p.floor, circ, { s: 0.12, d: 0.12 },
+      // 抬高至 2.42m（严格高于强电间 2.09m 开关柜顶、低于 2.60/2.80/3.00m 出线桥架，零穿模碰撞）
+      const zE = 2.42;
+      const zPanelTop = p.z + p.h / 2;
+      freeRun('FD-' + p.floor, p.floor, circ, { s: 0.085, d: 0.085 },
         [tx, ty, zE], [bx, by, zE], p.room, p.roomNum, 'feed');
+      if (zE > zPanelTop + 0.04) {
+        const dropId = 'FDD-' + p.floor;
+        D.conduits.push({
+          id: dropId, floor: p.floor, wall: null, kind: circ.kind, circuit: circ.id,
+          layer: 'feed', vert: true, x: bx, y: by, z0: zPanelTop, z1: zE,
+          s: 0.085, d: 0.085, at0: 0, at1: 0, z: (zPanelTop + zE) / 2,
+          room: p.room, roomNum: p.roomNum, added: false
+        });
+        circ.conduits.push(dropId);
+      }
       if (circ.rooms.indexOf(p.room) < 0) circ.rooms.push(p.room);
     });
 
@@ -781,7 +796,7 @@
           D.conduits.push({
             id: id, floor: p.floor, wall: null, kind: c.kind, circuit: c.id,
             layer: 'out', vert: true, x: px, y: py, z0: zTop, z1: z,
-            s: 0.05, d: 0.05, at0: 0, at1: 0, z: (zTop + z) / 2,
+            s: 0.036, d: 0.036, at0: 0, at1: 0, z: (zTop + z) / 2,
             room: p.room, roomNum: p.roomNum, added: false
           });
           c.conduits.push(id);
@@ -803,7 +818,7 @@
           if (!best || d < best.d) best = { x: hx, y: hy, d: d };
         });
         if (!best || best.d < 0.06) return;               // 已经贴在干线上，不用再搭
-        freeRun('PO-' + p.floor + '-' + c.id, p.floor, c, { s: 0.05, d: 0.05 },
+        freeRun('PO-' + p.floor + '-' + c.id, p.floor, c, { s: 0.036, d: 0.036 },
           [px, py, z], [best.x, best.y, z], p.room, p.roomNum, 'out');
       });
     });

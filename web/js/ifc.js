@@ -4,6 +4,9 @@
    2) 沿 IfcObjectPlacement 叠出世界矩阵
    3) 从 IfcExtrudedAreaSolid / IfcFacetedBrep 取几何，算出每个构件的包围盒
    4) 归到楼层，映射成系统内部的模型结构（房间/墙/板/柱/梁/门/窗/风管/阀）
+   5) 完整读取 Pset_SpaceCommon / Pset_AIBIM_RoomLoad / Pset_AIBIM_FM_Space /
+      Pset_WallCommon / Pset_SlabCommon / Pset_DoorCommon / Pset_WindowCommon /
+      Pset_DuctSegmentCommon / Pset_AIBIM_Valve 属性集，无损还原配筋、墙体类别与阀件拓扑
    导入后的碰撞判断、开洞判断、楼板校核全部按这份真实几何算，不再是固定场景。
 */
 (function () {
@@ -86,6 +89,15 @@
   const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
   const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
   const mul3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+
+  function parseRebar(str, defDia, defSp, defCover) {
+    const dia = defDia || 12, sp = defSp || 150, cover = defCover || 20;
+    const m = String(str || '').match(/(\d+)\s*@\s*(\d+)/);
+    const d = m ? (+m[1] || dia) : dia;
+    const s = m ? (+m[2] || sp) : sp;
+    const as = Math.round(Math.PI / 4 * d * d * 1000 / s * 10) / 10;
+    return { dia: d, sp: s, cover: cover, asx: as, asy: as };
+  }
 
   P.parse = function (text) {
     if (!text || text.indexOf('ISO-10303-21') < 0) throw new Error('这不是 IFC 文件');
@@ -229,7 +241,6 @@
         const dep = +s.args[3] || 0;
         const out = [];
         pts.forEach(p => {
-          // ExtrudedDirection 是在 Position 的局部坐标系里给的
           const b = [p[0], p[1], p[2] || 0];
           const t = [b[0] + d[0] * dep, b[1] + d[1] * dep, b[2] + d[2] * dep];
           [b, t].forEach(q => {
@@ -295,7 +306,6 @@
         });
       });
       if (!any) return null;
-      // IFC 的 (X 东, Y 北, Z 上) 与系统内部坐标一致，直接用
       return { x0, y0: Math.min(y0, y1), x1, y1: Math.max(y0, y1), z0, z1 };
     }
 
@@ -305,7 +315,7 @@
       const e = E[id];
       if (e.type !== 'IFCBUILDINGSTOREY') return;
       const elev = (+e.args[9] || 0) * LEN;
-      storeys.push({ id: +id, name: e.args[2] || '楼层', elev: elev });
+      storeys.push({ id: +id, guid: e.args[0] || '', name: e.args[2] || '楼层', elev: elev });
     });
     storeys.sort((a, b) => a.elev - b.elev);
     if (!storeys.length) storeys.push({ id: 0, name: '1F', elev: 0 });
@@ -352,7 +362,7 @@
     const KIND = {
       IFCSLAB: 'slab', IFCWALL: 'wall', IFCWALLSTANDARDCASE: 'wall', IFCWALLELEMENTEDCASE: 'wall',
       IFCCOLUMN: 'column', IFCBEAM: 'beam', IFCDOOR: 'door', IFCWINDOW: 'window', IFCSPACE: 'space',
-      IFCDUCTSEGMENT: 'duct', IFCFLOWSEGMENT: 'duct', IFCVALVE: 'valve', IFCPIPESEGMENT: 'duct'
+      IFCDUCTSEGMENT: 'duct', IFCFLOWSEGMENT: 'duct', IFCVALVE: 'valve', IFCPIPESEGMENT: 'duct', IFCCABLECARRIERSEGMENT: 'duct'
     };
 
     const buckets = { slab: [], wall: [], column: [], beam: [], door: [], window: [], space: [], duct: [], valve: [] };
@@ -367,27 +377,28 @@
     });
 
     const nameOf = it => (it.e.args[2] || '') + '';
+    const guidOf = it => (it.e.args[0] || '') + '';
     const count = Object.keys(buckets).reduce((s, k) => s + buckets[k].length, 0);
     if (!count) throw new Error('IFC 里没有读到可用的建筑构件');
 
     /* ---------------- 房间 ---------------- */
     const SLAB_DEF = { thk: 0.18, dia: 12, sp: 150, cover: 20, fc: 14.3, ft: 1.43, fy: 360, grade: 'C30', steel: 'HRB400', asx: 754, asy: 754 };
     const LIVE = [
-      [/机房|设备间|配电|水泵/, 7.0], [/档案|资料|储藏|库房/, 5.0],
-      [/实验|试验/, 4.0], [/会议|洽谈/, 2.5], [/走廊|过道/, 2.5],
-      [/楼梯|前室|电梯/, 3.5], [/办公|研发|工位/, 2.0], [/卫生间|洗手|厕所/, 2.0]
+      [/MRI|核磁/, 8.0], [/CT|机房|设备间|配电|水泵/, 7.0], [/DR|药房|档案|资料|储藏|库房/, 5.0],
+      [/手术|ICU|抢救|检验|实验|试验/, 4.0], [/透析|复苏|楼梯|前室|电梯|走廊|过道/, 3.5],
+      [/病房|会诊|会议|讨论|报告|护士|超声|洽谈|理疗/, 2.5], [/诊室|办公|值班|研发|工位|卫生间/, 2.0]
     ];
     const liveOf = use => { for (const [re, v] of LIVE) if (re.test(use)) return v; return 2.0; };
 
     const floors = storeys.map(s => {
       const next = storeys.find(x => x.level === s.level + 1);
-      return { level: s.level, name: s.name, elev: s.elev, height: next ? +(next.elev - s.elev).toFixed(2) : 4.2 };
+      return { level: s.level, guid: s.guid, name: s.name, elev: s.elev, height: next ? +(next.elev - s.elev).toFixed(2) : 3.9 };
     });
 
     // 板厚：按覆盖最多的小板反推
     const slabsRaw = buckets.slab.map(s => {
       const bb = s.bb;
-      return { bb, thk: Math.min(0.6, Math.max(0.08, bb.z1 - bb.z0)), ps: s.pset };
+      return { bb, thk: Math.min(0.6, Math.max(0.08, bb.z1 - bb.z0)), ps: s.pset, guid: guidOf(s) };
     });
 
     const rooms = [];
@@ -406,23 +417,46 @@
       usedNum[num] = true;
       const use = String(s.e.args[7] || ps['Category'] || ps['空间用途'] || '房间');
       const live = ps['楼面活荷载标准值'] != null ? +ps['楼面活荷载标准值'] : liveOf(use);
-      let thk = SLAB_DEF.thk, grade = 'C30';
-      let best = 0;
+      let thk = ps['板厚'] != null ? (+ps['板厚'] / 1000) : SLAB_DEF.thk;
+      let grade = String(ps['混凝土强度等级'] || 'C30');
+      let rbStr = ps['配筋'] || '';
+      let cover = +ps['保护层厚度'] || 20;
+      let steel = String(ps['钢筋牌号'] || 'HRB400');
+      let best = 0, bestSlab = null;
       slabsRaw.forEach(sl => {
         const ov = Math.max(0, Math.min(bb.x1, sl.bb.x1) - Math.max(bb.x0, sl.bb.x0)) *
           Math.max(0, Math.min(bb.y1, sl.bb.y1) - Math.max(bb.y0, sl.bb.y0));
-        if (ov > best) { best = ov; thk = sl.thk; grade = String(sl.ps['混凝土强度等级'] || 'C30'); }
+        if (ov > best) {
+          best = ov; bestSlab = sl;
+          thk = sl.thk;
+          grade = String(sl.ps['混凝土强度等级'] || grade);
+          if (!rbStr && sl.ps['配筋']) rbStr = sl.ps['配筋'];
+        }
       });
       thk = Math.round(thk * 1000) / 1000;
+      const rb = parseRebar(rbStr, SLAB_DEF.dia, SLAB_DEF.sp, cover);
+      const zone = ps['分区'] || (/走廊|过道|corridor/i.test(use + nameOf(s)) ? 'corr' : (/楼梯|电梯|core/i.test(use + nameOf(s)) ? 'core' : 'room'));
       rooms.push({
-        id: num, floor: s.level, num: num, name: (nameOf(s) || (num + ' 房间')),
+        id: num, guid: guidOf(s), ifcClass: 'IfcSpace',
+        floor: s.level, num: num, name: (nameOf(s) || (num + ' 房间')),
         use: use, live: live,
         x0: +bb.x0.toFixed(3), y0: +bb.y0.toFixed(3), x1: +bb.x1.toFixed(3), y1: +bb.y1.toFixed(3),
         area: +((bb.x1 - bb.x0) * (bb.y1 - bb.y0)).toFixed(2),
-        zone: /走廊|过道|corridor/i.test(use + nameOf(s)) ? 'corr' : 'room',
+        zone: zone,
         elev: floorElev[s.level] != null ? floorElev[s.level] : +bb.z0.toFixed(3),
-        slab: Object.assign({}, SLAB_DEF, { thk: thk, grade: grade }),
-        sides: {}
+        slab: Object.assign({}, SLAB_DEF, rb, { thk: thk, grade: grade, steel: steel }),
+        sides: {},
+        department: ps['所属部门'] || '',
+        workstations: ps['额定工位或人数'] != null ? +ps['额定工位或人数'] : undefined,
+        cleanliness: ps['环境与洁净标准'] || '',
+        fireZone: ps['防火分区'] || '',
+        fireRating: ps['耐火等级'] || '',
+        floorFinish: ps['地面做法'] || '',
+        ceilFinish: ps['吊顶做法'] || '',
+        wallFinish: ps['内墙做法'] || '',
+        envStd: ps['环境控制指标'] || '',
+        gbCode: ps['分类编码'] || '10-11.10.10',
+        _slabGuid: bestSlab ? bestSlab.guid : ''
       });
     });
 
@@ -430,17 +464,30 @@
     const walls = [];
     buckets.wall.forEach((w, i) => {
       const bb = w.bb;
+      const ps = w.pset || {};
       const dx = bb.x1 - bb.x0, dy = bb.y1 - bb.y0;
       const alongX = dx >= dy;
       const t = alongX ? dy : dx;
       if (t < 0.03 || (alongX ? dx : dy) < 0.2) return;
+      const nm = nameOf(w) || ('墙 ' + (i + 1));
+      let kind = ps['WallKind'] || '';
+      if (!kind) {
+        if (ps['IsExternal'] === 'T' || /外墙/.test(nm)) kind = 'ext';
+        else if (/走廊/.test(nm)) kind = 'corr';
+        else kind = 'part';
+      }
       walls.push({
-        id: 'W-' + w.level + '-' + (i + 1), floor: w.level, kind: 'int',
+        id: 'W-' + w.level + '-' + (i + 1), guid: guidOf(w), ifcClass: 'IfcWallStandardCase',
+        floor: w.level, kind: kind,
         p1: alongX ? [+bb.x0.toFixed(3), +((bb.y0 + bb.y1) / 2).toFixed(3)] : [+((bb.x0 + bb.x1) / 2).toFixed(3), +bb.y0.toFixed(3)],
         p2: alongX ? [+bb.x1.toFixed(3), +((bb.y0 + bb.y1) / 2).toFixed(3)] : [+((bb.x0 + bb.x1) / 2).toFixed(3), +bb.y1.toFixed(3)],
         t: +Math.max(0.06, t).toFixed(3), h: +(bb.z1 - bb.z0).toFixed(3),
         base: +bb.z0.toFixed(3), rooms: [], openings: [],
-        name: nameOf(w) || '墙 ' + (i + 1), _bb: bb
+        name: nm, _bb: bb,
+        fireRating: ps['FireRating'] || '',
+        acousticRating: ps['AcousticRating'] || '',
+        materialSummary: ps['构造做法'] || '',
+        gbCode: ps['分类编码'] || '30-13.20.10'
       });
     });
 
@@ -448,6 +495,7 @@
     const doors = [], windows = [];
     const mkOpening = (o, kind) => {
       const bb = o.bb;
+      const ps = o.pset || {};
       const dx = bb.x1 - bb.x0, dy = bb.y1 - bb.y0;
       const alongX = dx >= dy;
       const wide = Math.max(dx, dy);
@@ -474,12 +522,21 @@
       const base = host ? host.base : bb.z0;
       const sill = kind === 'window' ? Math.max(0, +(bb.z0 - base).toFixed(3)) : 0;
       const d = {
-        id: 'D' + (kind === 'door' ? 'D' : 'C') + '-' + o.id, kind: kind, floor: o.level,
+        id: 'D' + (kind === 'door' ? 'D' : 'C') + '-' + o.id, guid: guidOf(o),
+        ifcClass: kind === 'door' ? 'IfcDoor' : 'IfcWindow',
+        kind: kind, floor: o.level,
         wall: host ? host.id : '', name: nameOf(o) || (kind === 'door' ? '门' : '窗'),
-        pos: [+cx.toFixed(3), +cy.toFixed(3), +(base + sill).toFixed(3)],
+        pos: [+cx.toFixed(3), +cy.toFixed(3), +base.toFixed(3)],
         w: +w.toFixed(3), h: +h.toFixed(3), sill: sill,
         rooms: host ? host.rooms : [], dir: alongX ? [1, 0] : [0, 1],
-        t: host ? host.t : 0.2, host: host
+        t: host ? host.t : 0.2, host: host,
+        fireRating: ps['防火等级'] || '',
+        frameMaterial: ps['框料材质'] || ps['框料型材'] || '',
+        panelMaterial: ps['门扇构造'] || '',
+        glazing: ps['玻璃配置'] || '',
+        openType: ps['开启方式'] || '',
+        hardware: ps['五金配置'] || ps['五金件'] || '',
+        gbCode: ps['分类编码'] || (kind === 'door' ? '30-21.10.10' : '30-21.20.10')
       };
       if (host) host.openings.push({ kind: kind, at: at, w: w, h: h, sill: sill, name: d.name });
       (kind === 'door' ? doors : windows).push(d);
@@ -490,30 +547,40 @@
     /* ---------------- 柱 / 梁 ---------------- */
     const columns = [], beams = [];
     buckets.column.forEach((c, i) => {
-      const bb = c.bb;
+      const bb = c.bb, ps = c.pset || {};
       columns.push({
-        id: 'C-' + c.id, floor: c.level,
+        id: 'C-' + c.id, guid: guidOf(c), ifcClass: 'IfcColumn', floor: c.level,
         x: +((bb.x0 + bb.x1) / 2).toFixed(3), y: +((bb.y0 + bb.y1) / 2).toFixed(3), z: +bb.z0.toFixed(3),
-        s: +Math.max(0.2, Math.min(bb.x1 - bb.x0, bb.y1 - bb.y0)).toFixed(3), h: +(bb.z1 - bb.z0).toFixed(3)
+        s: +Math.max(0.2, Math.min(bb.x1 - bb.x0, bb.y1 - bb.y0)).toFixed(3), h: +(bb.z1 - bb.z0).toFixed(3),
+        grade: ps['混凝土强度等级'] || 'C35',
+        rebarMain: ps['纵向主筋'] || '12C22',
+        rebarTie: ps['箍筋配置'] || 'C8@100/200',
+        fireRating: ps['耐火极限'] || '3.00h',
+        gbCode: ps['分类编码'] || '30-11.10.10'
       });
     });
     buckets.beam.forEach((b, i) => {
-      const bb = b.bb;
+      const bb = b.bb, ps = b.pset || {};
       const alongX = (bb.x1 - bb.x0) >= (bb.y1 - bb.y0);
       const w = alongX ? (bb.y1 - bb.y0) : (bb.x1 - bb.x0);
       const h = bb.z1 - bb.z0;
       beams.push({
-        id: 'B-' + b.id, floor: b.level, axis: alongX ? 'x' : 'y',
+        id: 'B-' + b.id, guid: guidOf(b), ifcClass: 'IfcBeam', floor: b.level, axis: alongX ? 'x' : 'y',
         a: [alongX ? bb.x0 : (bb.x0 + bb.x1) / 2, alongX ? (bb.y0 + bb.y1) / 2 : bb.y0, bb.z1],
         b: [alongX ? bb.x1 : (bb.x0 + bb.x1) / 2, alongX ? (bb.y0 + bb.y1) / 2 : bb.y1, bb.z1],
-        w: +Math.max(0.15, w).toFixed(3), h: +Math.max(0.2, h).toFixed(3)
+        w: +Math.max(0.15, w).toFixed(3), h: +Math.max(0.2, h).toFixed(3),
+        grade: ps['混凝土强度等级'] || 'C30',
+        rebarMain: ps['纵向主筋'] || '上部4C20 下部4C22',
+        rebarTie: ps['箍筋配置'] || 'C8@100/200',
+        fireRating: ps['耐火极限'] || '2.00h',
+        gbCode: ps['分类编码'] || '30-11.15.10'
       });
     });
 
     /* ---------------- 风管 / 阀 ---------------- */
     const ducts = [], valves = [];
     buckets.duct.forEach((d, i) => {
-      const bb = d.bb;
+      const bb = d.bb, ps = d.pset || {};
       const dx = bb.x1 - bb.x0, dy = bb.y1 - bb.y0, dz = bb.z1 - bb.z0;
       let a, b, w, h;
       const zc = (bb.z0 + bb.z1) / 2;
@@ -529,20 +596,54 @@
         a = [(bb.x0 + bb.x1) / 2, bb.y0, zc]; b = [(bb.x0 + bb.x1) / 2, bb.y1, zc];
         w = Math.max(0.15, dx); h = Math.max(0.15, dz);
       }
+      const dType = d.e.type;
+      const dName = nameOf(d);
+      const dSysId = ps['系统编号'] || ('FAU-' + d.level + 'F');
+      const dSys = ps['系统类型'] || (dType === 'IFCCABLECARRIERSEGMENT' ? 'weak'
+        : dType === 'IFCPIPESEGMENT' ? (/医用|氧|气|MG/i.test(dName + dSysId) ? 'medgas' : 'water') : 'hvac');
       ducts.push({
-        id: 'DU-' + (d.level) + '-' + (i + 1), floor: d.level,
+        id: ps['Reference'] || ('DU-' + (d.level) + '-' + (i + 1)), guid: guidOf(d),
+        ifcClass: dType === 'IFCCABLECARRIERSEGMENT' ? 'IfcCableCarrierSegment' : dType === 'IFCPIPESEGMENT' ? 'IfcPipeSegment' : 'IfcDuctSegment',
+        system: dSys,
+        floor: d.level,
         a: a.map(v => +v.toFixed(3)), b: b.map(v => +v.toFixed(3)),
-        w: +w.toFixed(3), h: +h.toFixed(3), name: nameOf(d)
+        w: +w.toFixed(3), h: +h.toFixed(3), name: dName,
+        systemId: dSysId,
+        systemName: ps['系统名称'] || '',
+        medium: ps['输送介质'] || (dSys === 'water' ? '生活/医用给水' : dSys === 'medgas' ? '中心供氧/负压吸引' : dSys === 'weak' ? '医疗HIS/呼叫/安防弱电' : '洁净新风'),
+        material: ps['板材材质'] || ps['管材材质'] || '镀锌钢板',
+        insulation: ps['保温做法'] || '20mm橡塑保温',
+        flowRate: ps['设计风量'] != null ? +ps['设计风量'] : undefined,
+        velocity: ps['设计风速'] != null ? +ps['设计风速'] : undefined,
+        gbCode: ps['分类编码'] || '40-21.30.10'
       });
     });
     buckets.valve.forEach((v, i) => {
       const bb = v.bb;
-      const ps = v.pset;
+      const ps = v.pset || {};
+      const servesStr = String(ps['服务房间列表'] || '').trim();
+      const psetServes = servesStr ? servesStr.split(/[,;，；\s]+/).filter(Boolean) : [];
+      const kindMap = { '楼层总阀': 'main', '分区阀': 'zone', '房间支管阀': 'room', 'main': 'main', 'zone': 'zone', 'room': 'room' };
+      const psetKind = kindMap[ps['阀门代码']] || kindMap[ps['阀门类型']] || 'room';
+      const vSysId = ps['系统编号'] || ('FAU-' + v.level + 'F');
+      const vSys = ps['系统类型'] || (/^W-/i.test(vSysId) || /水阀/.test(nameOf(v)) ? 'water' : (/^MG-/i.test(vSysId) || /气阀|供氧/.test(nameOf(v)) ? 'medgas' : 'hvac'));
       valves.push({
-        id: 'V' + v.id, floor: v.level,
+        id: ps['阀门编号'] || ('V' + v.id), guid: guidOf(v), ifcClass: 'IfcValve', floor: v.level, system: vSys,
         name: nameOf(v) || ps['阀门编号'] || ('阀 ' + (i + 1)),
-        room: '', pos: [+((bb.x0 + bb.x1) / 2).toFixed(3), +((bb.y0 + bb.y1) / 2).toFixed(3), +((bb.z0 + bb.z1) / 2).toFixed(3)],
-        parent: null, serves: [], kind: 'room', open: true
+        room: ps['所在房间'] || '',
+        pos: [+((bb.x0 + bb.x1) / 2).toFixed(3), +((bb.y0 + bb.y1) / 2).toFixed(3), +((bb.z0 + bb.z1) / 2).toFixed(3)],
+        parent: null, serves: [], kind: 'room',
+        open: ps['状态'] ? (ps['状态'] !== '关闭') : true,
+        _psetId: ps['阀门编号'] || '',
+        _psetParent: ps['父阀编号'] || '',
+        _psetServes: psetServes,
+        _psetKind: psetKind,
+        systemId: ps['系统编号'] || ('FAU-' + v.level + 'F'),
+        model: ps['型号规格'] || '',
+        actuator: ps['执行机构'] || '',
+        manufacturer: ps['生产厂家'] || '',
+        baPoint: ps['BA监控点位'] || '',
+        gbCode: ps['分类编码'] || '40-21.40.10'
       });
     });
 
@@ -571,6 +672,7 @@
     });
     // 阀件归到它所在/最近的房间
     valves.forEach(v => {
+      if (v.room && rooms.some(r => r.id === v.room)) return;
       const hit = rooms.filter(r => r.floor === v.floor &&
         v.pos[0] > r.x0 && v.pos[0] < r.x1 && v.pos[1] > r.y0 && v.pos[1] < r.y1);
       if (hit.length) v.room = hit[0].id;
@@ -603,9 +705,9 @@
         name: built || '导入模型', subtitle: '用户上传 IFC · ' + floors.length + ' 层 · ' + sortedRooms.length + ' 个房间',
         system: 'AIbim 运维系统', floors: floors.length,
         roof: +(maxZ || 4.2).toFixed(2), area: +area.toFixed(1),
-        standards: ['GB 50009-2012', 'GB 50010-2010', 'GB 50068-2018', 'GB 50292-2015'],
+        standards: ['GB 50009-2012', 'GB 50010-2010', 'GB 50068-2018', 'GB 50292-2015', 'GB/T 51269-2017'],
         span: { x: [Math.min.apply(null, xs) || 0, Math.max.apply(null, xs) || 33], y: [Math.min.apply(null, ys) || 0, Math.max.apply(null, ys) || 15] },
-        note: '由上传的 IFC 解析生成 · 板上配筋按默认值估算',
+        note: '由上传的 IFC 解析生成 · 含 Pset 配筋、构造与拓扑属性还原',
         source: 'ifc', w: (Math.max.apply(null, xs) || 33), d: (Math.max.apply(null, ys) || 15.6)
       },
       floors, rooms: sortedRooms, walls, slabs: [], columns, beams, doors, windows, ducts, valves,
@@ -618,10 +720,13 @@
     // 每间房一块板
     sortedRooms.forEach(r => {
       model.slabs.push({
-        id: 'S-' + r.id, floor: r.floor, room: r.id,
+        id: 'S-' + r.id, guid: r._slabGuid || '', ifcClass: 'IfcSlab',
+        floor: r.floor, room: r.id,
         x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1,
-        top: r.elev, thk: r.slab.thk, slab: r.slab
+        top: r.elev, thk: r.slab.thk, slab: r.slab,
+        live: r.live, gbCode: '30-11.20.10'
       });
+      delete r._slabGuid;
     });
 
     return model;

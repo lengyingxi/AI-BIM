@@ -1,0 +1,64 @@
+# ==============================================================================
+# AI-BIM 平台 Revit IFC4 用户自定义特性集映射配置文件
+# 用法：Revit -> 文件 -> 导出 -> IFC -> 修改设置 -> 特性集 ->
+#       勾选「导出用户定义的特性集」并加载本文件
+# ==============================================================================
+
+PropertySet:	Pset_AIBIM_RoomLoad	I	IfcSpace
+	房间编号	Label	AIBIM_RoomNumber
+	楼面活荷载标准值	Real	AIBIM_LiveLoad_kNm2
+	板厚	Real	AIBIM_SlabThickness_mm
+	混凝土强度等级	Label	AIBIM_ConcreteGrade
+	配筋	Label	AIBIM_RebarSpec
+	保护层厚度	Real	AIBIM_Cover_mm
+	钢筋牌号	Label	AIBIM_SteelGrade
+
+PropertySet:	Pset_AIBIM_FM_Space	I	IfcSpace
+	所属部门	Label	AIBIM_Department
+	环境与洁净标准	Label	AIBIM_Cleanliness
+	防火分区	Label	AIBIM_FireZone
+	耐火等级	Label	AIBIM_FireRating
+	地面做法	Label	AIBIM_FloorFinish
+	吊顶做法	Label	AIBIM_CeilingFinish
+	内墙做法	Label	AIBIM_WallFinish
+
+PropertySet:	Pset_WallCommon	I	IfcWall, IfcWallStandardCase
+	WallKind	Label	AIBIM_WallKind
+	FireRating	Label	AIBIM_FireRating
+	LoadBearing	Boolean	Structural
+	IsExternal	Boolean	IsExternal
+
+PropertySet:	Pset_DuctSegmentCommon	I	IfcDuctSegment
+	系统类型	Label	AIBIM_MEP_SystemType
+	系统编号	Label	AIBIM_MEP_SystemId
+	系统名称	Label	AIBIM_MEP_SystemName
+	输送介质	Label	AIBIM_MEP_Medium
+	板材材质	Label	AIBIM_MEP_Material
+	保温做法	Label	AIBIM_MEP_Insulation
+
+PropertySet:	Pset_PipeSegmentCommon	I	IfcPipeSegment
+	系统类型	Label	AIBIM_MEP_SystemType
+	系统编号	Label	AIBIM_MEP_SystemId
+	系统名称	Label	AIBIM_MEP_SystemName
+	输送介质	Label	AIBIM_MEP_Medium
+	管材材质	Label	AIBIM_MEP_Material
+	保温做法	Label	AIBIM_MEP_Insulation
+
+PropertySet:	Pset_CableCarrierSegmentCommon	I	IfcCableCarrierSegment
+	系统类型	Label	AIBIM_MEP_SystemType
+	系统编号	Label	AIBIM_MEP_SystemId
+	系统名称	Label	AIBIM_MEP_SystemName
+	输送介质	Label	AIBIM_MEP_Medium
+
+PropertySet:	Pset_AIBIM_Valve	I	IfcValve
+	阀门编号	Label	AIBIM_ValveId
+	系统类型	Label	AIBIM_MEP_SystemType
+	阀门代码	Label	AIBIM_ValveKind
+	父阀编号	Label	AIBIM_ParentValveId
+	服务房间列表	Label	AIBIM_ServesRooms
+	所在房间	Label	AIBIM_RoomNumber
+	系统编号	Label	AIBIM_MEP_SystemId
+	型号规格	Label	AIBIM_ValveModel
+	执行机构	Label	AIBIM_ValveActuator
+	生产厂家	Label	AIBIM_Manufacturer
+	BA监控点位	Label	AIBIM_BAPoint
