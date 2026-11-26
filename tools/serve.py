@@ -917,7 +917,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(503, {'error': 'edge-tts not installed'})
         try:
             body = json.loads(self._body().decode('utf-8', 'ignore') or '{}')
-            text = str(body.get('text') or '').strip()[:140]
+            text = str(body.get('text') or '').strip()[:260]
             if not text:
                 return self._json(400, {'error': 'empty text'})
             data = _edge_tts_synth(text)

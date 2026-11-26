@@ -807,8 +807,8 @@
   function viewModePrompt() {
     const isPro = window.BIM && window.BIM.app && window.BIM.app.getViewMode && window.BIM.app.getViewMode() === 'pro';
     return isPro
-      ? '【回答模式：专业版（工程与维修人员）】必须给出清晰的校验逻辑（结构/荷载安全系数、板厚跨度、管径/阀门/回路参数或中国国标规范条文）及明确的工程建议结论。'
-      : '【回答模式：普通版（极简结论）】严格控制在 1 句话（不超过 35 字）内，只给核心结论或房号列表，禁止解释过程、禁止重复罗列、禁止任何技术参数。';
+      ? '【回答模式：专业版（工程与维修人员）】涉及本系统BIM业务时，必须给出清晰的校验逻辑（结构/荷载安全系数、板厚跨度、管径/阀门/回路参数或中国国标规范条文）及明确结论；若为非本系统业务的通用提问，请直接自然、完整地回答。'
+      : '【回答模式：普通版（极简结论）】涉及本系统BIM业务时控制在 1~2 句内直给核心结论或房号；若为非本系统业务的通用提问或闲聊，直接自然、友好地用大模型本身知识回答，不必强行压成房号格式。';
   }
   function buildMsgs(text, sys) {
     const memSum = A.mem.summary ? ('\n\n【早期对话记忆摘要】\n' + A.mem.summary) : '';
@@ -826,10 +826,10 @@
      让模型直接选工具、填参数，比让它手写一段 JSON 步骤稳得多：
      工具名不会写错，参数有 schema 约束，也就不会出现"听懂了但没执行"。 */
   const TOOL_SYS_HEAD = [
-    '你是「韧性医院」智能运维系统的现场助手，在一个三维 BIM 模型上帮用户干活。',
-    '凡是能操作模型或查询运维资产统计的（放/删/改/换/挪设备、开门窗、切视角、关阀门、查房间数/办公室数/椅子病床数/医疗设备种类与数量/管网统计），必须调用对应 MCP 工具，不要凭空猜测数字。',
-    '能一次调多个就并行调；用户说了房间号就用他的，没说就沿用上下文。',
-    '不能操作的问题（解释、建议、为什么）直接用一句口语回答，不要再调工具。',
+    '你是「韧性医院」智能运维系统的现场助手，同时具备完整的通用大模型问答能力。',
+    '【业务与通用问答边界（极重要）】只有当用户的请求涉及本医院三维 BIM 系统业务（放/删/改/换/挪设备、开门窗、拆墙打通、承重/安全系数计算、管网/阀门/强电回路控制与影响分析、模型视角切换、医院楼层/房间/家具/设备/管网资产统计）时，才调用对应 MCP 工具，不要凭空猜测模型里的数字。',
+    '【非业务通用问答】如果用户只是日常闲聊、通用知识问答、百科、算术、写文案、讲笑话、或与本医院 BIM 模型操作无关的任意提问，严禁调用任何系统工具，直接用你自己的通用知识自然、准确地回答用户！',
+    '能一次调多个业务工具就并行调；用户说了房间号就用他的，没说就沿用上下文。',
     '回答用中文，简短，不要提工具名、参数、JSON。',
     '设备名对不上时选最接近的那台（"水冷机组"→"风冷冷水机组"），不要反问。',
     '【意图不明或缺少参数必须先反问并给选项】当用户只说「开个门」「开个窗」「放个设备」「关个阀」「拆墙」「改尺寸」等缺少目标房间/设备/管路类型的模糊指令时，严禁调用 list_scene 倾倒全楼清单！必须简短反问缺失条件并给出 3~4 个具体选项等待用户确认。',
@@ -1001,10 +1001,40 @@
   };
   A.toolToStep = TOOL2STEP;      // 给 Agent 循环用：每次工具调用顺手记一笔内部步骤
 
-  /* 这句是不是"要动手"的话：要动手就逼模型调工具，别让它嘴上说做了 */
-  const ACTY = /开|关|放|摆|挪|移|搬|撤|删|改|换|替换|加宽|加高|调小|调大|缩小|扩大|聚焦|只显示|隐藏|切到|看看|显示|查一下|列出|加上|去掉|撤回|撤销/;
+  /* 这句是不是"要动手操作本系统BIM模型"的话：
+     必须同时具备操作动词 + 本系统业务对象（房号/楼层/设备/门窗墙/管阀电/视角/资产等），
+     避免用户日常闲聊（如「开心点」「关于AI聊两句」「换个话题」）被强行 tool_choice=required 逼去调系统工具 */
+  /* 补：官方这版只放了「加宽/加高/加上」，把最常见的「加 / 新增 / 装 / 拆」漏了，
+     导致「给415加个门洞」「把这扇门拆掉」这类标准指令被判成闲聊、走纯对话通道而不执行。
+     这里只补动词，业务对象仍由 BIM_BIZ 兜住，不会误伤日常聊天。 */
+  const ACTY = /开|关|放|摆|挪|移|搬|撤|删|改|换|替换|加|新增|添加|安装|装|拆|砌|建|加宽|加高|拓宽|调小|调大|缩小|扩大|聚焦|只显示|隐藏|切到|看看|显示|查一下|列出|加上|去掉|撤回|撤销|打通|拆墙|合闸|断电|停电|送电/;
   const ASKY = /为什么|怎么|能不能|可不可以|行不行|吗|？|\?|多少|几台|什么|在哪|解释|建议|应该|是不是/;
-  function looksAction(text) { return ACTY.test(text) && !ASKY.test(text); }
+  const BIM_BIZ = /(?:[1-5]\d{2}[A-Za-z]?|[1-5一二三四五]\s*[楼层Ff]|设备|核磁|MRI|CT|DSA|氧舱|空压机|冷水机|离心机|透析|配电|强电|弱电|回路|空开|电闸|照明|插座|动力|阀门|总阀|水阀|气阀|风阀|管线|管道|风管|水管|医气|新风|给水|暖通|门洞|那扇门|这扇门|开门|关门|拓门|改门|拆门|移门|开窗|关窗|改窗|拆窗|移窗|窗户|隔墙|拆墙|打通|楼板|承重|安全系数|视角|全楼|模型|吊顶|家具|资产|房间|病房|手术室|诊室|走廊|这间|那间|刚才那|它|撤回|撤销)/i;
+  function looksAction(text) {
+    const s = String(text || '');
+    return ACTY.test(s) && BIM_BIZ.test(s) && !ASKY.test(s);
+  }
+  A.looksAction = looksAction;
+
+  /* 纯大模型通用对话通道（不带 tools，用于非系统业务的通用问答或工具通道降级兜底） */
+  const CHAT_SYS = [
+    '你是「韧性医院」智能助手，同时也是一个知识渊博、亲切自然的中文通用 AI 助手。',
+    '用户当前的问题不涉及三维 BIM 模型操作，请直接用你自己的知识清晰、自然、友好地回答用户。',
+    '回答末尾可附带 1 句简洁口语化的 <voice>...</voice> 标签用于语音播报（不超过 60 字）。'
+  ].join('\n');
+  A.chat = async function (text) {
+    if (!A.cfg || !A.cfg.on) return { ok: false, err: '未启用大模型' };
+    const msgs = [{ role: 'system', content: CHAT_SYS }];
+    const hist = A.mem.turns.slice(-8);
+    if (hist.length && hist[hist.length - 1].role === 'user' && hist[hist.length - 1].text === text) hist.pop();
+    hist.forEach(t => msgs.push({ role: t.role === 'ai' ? 'assistant' : 'user', content: t.text }));
+    msgs.push({ role: 'user', content: text });
+    const r = await post(msgs, { json: false, maxTokens: 700, think: false, timeout: Math.max(A.cfg.timeout || 0, 45000) });
+    if (!r.ok || !r.raw) return { ok: false, err: r.err || '无回复', hint: r.hint || '' };
+    A.llmState = { ok: true, msg: '大模型', at: Date.now() };
+    const sv = splitVoice(r.raw);
+    return { ok: true, reply: sv.display, voice: sv.voice };
+  };
 
   async function askTools(text) {
     const T = window.BIM.mcp;
@@ -1118,8 +1148,9 @@
 
     // 轮数用完：把工具收走逼它总结，免得卡在"再调一次"里空转
     const fin = await post(msgs, { tools: T.tools, toolChoice: 'none', json: false, maxTokens: 400, think: false, strictTools: true });
+    const finSv = fin.ok ? splitVoice(fin.raw) : { display: '', voice: '' };
     return {
-      ok: true, reply: fin.ok ? String(fin.raw || '').trim() : '', trace: trace,
+      ok: true, reply: finSv.display, voice: finSv.voice, trace: trace,
       calls: calls, rounds: A.MAX_ROUNDS, truncated: true
     };
   };

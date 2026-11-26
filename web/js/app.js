@@ -343,14 +343,14 @@
         .replace(/[、，,]+/g, '，')
         .replace(/\s+/g, ' ').trim();
       if (N && N.speakable) s = N.speakable(s);
-      // 保留完整关键信息（最高 96 字，不截断核心安全系数与推荐房间）
+      // 保留完整语义句（最高 180 字，避免播到一半被截断显得不自然）
       const parts = s.split(/[。！？!?\n]+/).map(x => x.trim()).filter(Boolean);
       if (!parts.length) return '';
       let out = '';
       for (let i = 0; i < parts.length; i++) {
         const cand = out ? (out + '，' + parts[i]) : parts[i];
-        if (cand.length <= 94) out = cand;
-        else if (!out) { out = parts[i].slice(0, 92); break; }
+        if (cand.length <= 180) out = cand;
+        else if (!out) { out = parts[i].slice(0, 178); break; }
         else break;
       }
       if (!/[。！？]$/.test(out)) out += '。';
@@ -368,17 +368,22 @@
       this._lastText = summary;
       this._speaking = true;
       bargeStreak = 0;
+      clearTimeout(voiceTimer);
       const wasLive = listening;
       // 本机离线识别保持轻量监听以支持「真说话打断，杂音不打断」；仅清空播报前积压的旧缓冲
       if (asrMode === 'local') { pcmQ = []; pcmBytes = 0; }
       else if (wasLive) { hush = true; try { rec && rec.stop(); } catch (e) { } }
-      ttsUntil = Date.now() + Math.min(9000, 1400 + summary.length * 130);
+      // 宽松看门狗上限（绝不把正在正常播放的长句在 8~9 秒强行掐断）
+      ttsUntil = Date.now() + Math.max(25000, 4000 + summary.length * 260);
+      let keepAlive = 0;
+      const clearKeep = () => { if (keepAlive) { clearInterval(keepAlive); keepAlive = 0; } };
       const back = () => {
+        clearKeep();
         if (seq !== this._seq) return;
         this._speaking = false;
         bargeStreak = 0;
         hush = false;
-        hushUntil = Date.now() + 320;
+        hushUntil = Date.now() + 360;
         if (asrMode !== 'local' && wasLive && listening && rec) { try { rec.start(); } catch (e) { } }
       };
       const speakBrowser = () => {
@@ -386,18 +391,25 @@
         try {
           speechSynthesis.cancel();
           const u = new SpeechSynthesisUtterance(summary);
-          u.lang = 'zh-CN'; u.rate = 1.22; u.pitch = 1.03; u.volume = 1.0;
+          u.lang = 'zh-CN'; u.rate = 1.15; u.pitch = 1.02; u.volume = 1.0;
           if (this.voice) u.voice = this.voice;
           u.onend = back; u.onerror = back;
           speechSynthesis.speak(u);
-          if (wasLive) setTimeout(back, Math.min(8000, 1800 + summary.length * 140));
+          // 规避 Chrome speechSynthesis 播超过 ~14 秒自动静音卡死的已知 bug
+          keepAlive = setInterval(() => {
+            if (seq !== this._seq || !window.speechSynthesis || !speechSynthesis.speaking) { clearKeep(); return; }
+            try { speechSynthesis.pause(); speechSynthesis.resume(); } catch (e) { }
+          }, 9000);
+          setTimeout(() => {
+            if (seq === this._seq && (!window.speechSynthesis || !speechSynthesis.speaking)) back();
+          }, Math.max(22000, 4000 + summary.length * 240));
         } catch (e) { back(); }
       };
       if (!this._serverTts) { speakBrowser(); return; }
       const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
       /* 超时只是防"请求彻底卡死"，不能当"等不及就换机械音"用：
          本机 edge-tts 首次合成要现连微软服务，实测 2.5~6.7 秒（含一次重试可能到 12 秒），
-         原来设 900ms 会把每一次真人语音都掐掉，全部回落浏览器合成音（听起来就是"不自然"）。
+         设得太短会把真人语音掐掉、全部回落浏览器合成音（听起来就是"不自然"）。
          这里给 12 秒，与服务端 15 秒上限配合，保证正常网络下人声一定能出来。 */
       const timer = ac ? setTimeout(() => { try { ac.abort(); } catch (e) { } }, 12000) : 0;
       fetch('/tts', {
@@ -413,13 +425,18 @@
         const url = URL.createObjectURL(blob);
         const a = new Audio(url);
         this._audio = a;
+        a.onloadedmetadata = () => {
+          if (seq === this._seq && isFinite(a.duration) && a.duration > 0) {
+            ttsUntil = Date.now() + Math.ceil(a.duration * 1000) + 3000;
+          }
+        };
         const done = () => { URL.revokeObjectURL(url); if (this._audio === a) this._audio = null; back(); };
         a.onended = done; a.onerror = () => { done(); speakBrowser(); };
         a.play().catch(() => { done(); speakBrowser(); });
       }).catch(() => { if (timer) clearTimeout(timer); speakBrowser(); });
     },
     isSpeaking() {
-      return !!(this._speaking || (this._audio && !this._audio.paused) || (window.speechSynthesis && window.speechSynthesis.speaking));
+      return !!(this._speaking || (this._audio && !this._audio.paused && !this._audio.ended) || (window.speechSynthesis && window.speechSynthesis.speaking));
     },
     stop() {
       this._seq++; this._llmSeq++;
@@ -516,17 +533,37 @@
      speak() 之后 speaking 会一直挂着 true，不设上限麦克风就永远醒不过来。 */
   let bargeStreak = 0;   // 播报期间连续高能量人声帧计数（防单帧拍桌/点击杂音误打断）
   const NOISE_ONLY_RE = /^[嗯啊呃哦哈呵嘿咦哇呀呢吧嘛的了着过吧么吗、，。？！,.!?\s]{1,3}$/;
+  const INTERRUPT_RE = /^(停|停一下|别说了|等等|打住|暂停|闭嘴|好了|行了)$/;
+
+  function normEchoText(s) {
+    const DIG = '零一二三四五六七八九';
+    return String(s || '')
+      .replace(/[、，。？！,.!?\s：:;；“”"''（）()【】\[\]]+/g, '')
+      .replace(/\d/g, d => DIG[+d])
+      .toLowerCase();
+  }
 
   /* 判断识别出的文本是否为有效人声（排除杂音语气词与 AI 自身播报回声） */
   function isRealHumanSpeech(txt, duringTts) {
     const clean = String(txt || '').replace(/[、，。？！,.!?\s]+/g, '').trim();
     if (!clean) return false;
+    if (INTERRUPT_RE.test(clean)) return true;
     if (NOISE_ONLY_RE.test(clean)) return false;
-    // 播报期间要求至少识别出 2 个有效字符（或明确打断词「停」），单字杂音绝不打断
-    if (duringTts && clean.length < 2 && clean !== '停') return false;
-    // 回声过滤：如果识别内容几乎完全是 AI 正在播报的原句片段，判定为扬声器回声，不打断
-    const aiSpoken = String((TTS && TTS._lastText) || '').replace(/[、，。？！,.!?\s]+/g, '');
-    if (duringTts && aiSpoken && clean.length >= 2 && aiSpoken.indexOf(clean) >= 0) return false;
+    // 播报期间要求至少识别出 2 个有效字符（或明确打断词），单字杂音绝不打断
+    if (duringTts && clean.length < 2) return false;
+    // 回声过滤：统一数字/中文数字写法，检查子串及字符重叠率（>=50% 重叠判定为扬声器回声）
+    if (duringTts) {
+      const aiNorm = normEchoText(TTS && TTS._lastText);
+      const usrNorm = normEchoText(clean);
+      if (aiNorm && usrNorm.length >= 2) {
+        if (aiNorm.indexOf(usrNorm) >= 0) return false;
+        let hit = 0;
+        for (let i = 0; i < usrNorm.length; i++) {
+          if (aiNorm.indexOf(usrNorm[i]) >= 0) hit++;
+        }
+        if (hit / usrNorm.length >= 0.5) return false;
+      }
+    }
     return true;
   }
 
@@ -534,7 +571,9 @@
     // AI 尚未回答完成（busy）或刚播完回声尾期间，拒绝杂音灌入
     if (busy || hush || Date.now() < hushUntil) return true;
     if (TTS.isSpeaking()) {
-      if (Date.now() >= ttsUntil) {
+      // 正在正常播放的 <audio> 绝不被估算超时中途掐断；仅在浏览器 speechSynthesis 疑似卡死超时时兜底释放
+      const audioPlaying = !!(TTS._audio && !TTS._audio.paused && !TTS._audio.ended);
+      if (!audioPlaying && Date.now() >= ttsUntil) {
         TTS.stop();
         hushUntil = Date.now() + 300;
         return true;
@@ -795,8 +834,8 @@
       }
       const rms = Math.sqrt(sum / meterData.length);
       if (TTS.isSpeaking()) {
-        // 播报中需要明显高于环境杂音的持续人声（rms > 0.048 连续 >= 2 拍即 >= 400ms）才进入语义打断校验
-        if (rms > 0.048) {
+        // 播报中需要明显高于扬声器回声与环境杂音的持续人声（rms > 0.065 连续 >= 2 拍即 >= 400ms）才进入语义打断校验
+        if (rms > 0.065) {
           bargeStreak++;
           if (bargeStreak >= 2) {
             heardAny = true;
@@ -3188,14 +3227,18 @@
         A.llmState = { ok: false, msg: loopRes.err || '未返回', hint: loopRes.hint || '', at: Date.now() };
       }
 
-      /* 模型一个字都没动手：本地能解析出实质动作就本地办，实在办不了才用它那句回答 */
+      /* 模型判断不需要调系统工具（如日常闲聊/通用问答）并直接给出回复：
+         仅当用户原话明确属于本系统 BIM 业务动手指令（looksAction=true 且本地解析出具体业务步骤）时才本地补执行；
+         其余情况全部直接采用大模型自身的回复，绝不丢弃！ */
       if (loopRes && loopRes.ok && !(loopRes.calls > 0)) {
         const lp = A.local(text);
-        const real = lp.steps && lp.steps.length && lp.steps[0].act !== 'unknown';
-        if (real) { lp.reply = ''; plan = lp; }
+        const st0 = lp && lp.steps && lp.steps[0];
+        const isBizAction = !!(A.looksAction && A.looksAction(text) && st0 && st0.act !== 'unknown' && st0.act !== 'ask' && st0.act !== 'help');
+        if (isBizAction) { lp.reply = ''; plan = lp; }
         else if (loopRes.reply) {
           stopTyping(typing); busy = false;
           window.BIM._lastPlan = { source: 'llm', tools: [], steps: [], reply: loopRes.reply };
+          if (A.remember) { A.remember('user', text); A.remember('ai', loopRes.reply); }
           ST.mute = false;
           ai(loopRes.reply, null, loopRes.voice || true);
           flushChips(); paintAI(); notifyLLMDown();
@@ -3212,13 +3255,30 @@
       }
       try { plan = await A.plan(text); } catch (e) { plan = null; }
     }
+
+    const isUnknownPlan = !plan || !plan.steps || !plan.steps.length || (plan.steps.length === 1 && plan.steps[0].act === 'unknown');
+    if (isUnknownPlan && A.cfg.on && A.chat) {
+      // 非系统业务问题（或工具通道未命中）直接走纯大模型对话，不再机械回复「没听清」
+      let chatRes = null;
+      try { chatRes = await A.chat(text); } catch (e) { chatRes = null; }
+      if (chatRes && chatRes.ok && chatRes.reply) {
+        stopTyping(typing); busy = false;
+        window.BIM._lastPlan = { source: 'llm-chat', tools: [], steps: [], reply: chatRes.reply };
+        if (A.remember) { A.remember('user', text); A.remember('ai', chatRes.reply); }
+        ST.mute = false;
+        ai(chatRes.reply, null, chatRes.voice || true);
+        flushChips(); paintAI(); notifyLLMDown();
+        return;
+      }
+    }
+
     stopTyping(typing);
     busy = false;
     paintAI();
     window.BIM._lastPlan = plan;      // 调试用：看这句被拆成了什么
     notifyLLMDown();
 
-    if (!plan || !plan.steps || !plan.steps.length || (plan.steps.length === 1 && plan.steps[0].act === 'unknown')) {
+    if (isUnknownPlan) {
       if (await tryAssetStatsQuery(text)) return;
       if (!plan || !plan.steps || !plan.steps.length) { fallbackSay(text); return; }
     }
