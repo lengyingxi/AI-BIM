@@ -395,7 +395,11 @@
       };
       if (!this._serverTts) { speakBrowser(); return; }
       const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = ac ? setTimeout(() => { try { ac.abort(); } catch (e) { } }, 900) : 0;
+      /* 超时只是防"请求彻底卡死"，不能当"等不及就换机械音"用：
+         本机 edge-tts 首次合成要现连微软服务，实测 2.5~6.7 秒（含一次重试可能到 12 秒），
+         原来设 900ms 会把每一次真人语音都掐掉，全部回落浏览器合成音（听起来就是"不自然"）。
+         这里给 12 秒，与服务端 15 秒上限配合，保证正常网络下人声一定能出来。 */
+      const timer = ac ? setTimeout(() => { try { ac.abort(); } catch (e) { } }, 12000) : 0;
       fetch('/tts', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: summary }),
